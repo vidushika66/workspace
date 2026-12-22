@@ -1,0 +1,41 @@
+Chat with Ministral
+This module deploys Open WebUI , a self-hosted web interface for interacting with large language models.
+
+Deploy Open WebUI Application
+You can review the content of the manifest:
+
+1
+cat 800-ray/openwebui.yml
+
+Apply the Open WebUI deployment:
+
+1
+kubectl apply -f 800-ray/openwebui.yml
+
+Access the Application
+Wait for the pod to become ready and the LoadBalancer to be provisioned, then get the application URL:
+
+1
+2
+3
+4
+5
+6
+7
+# Wait for the Open WebUI pod to be ready
+kubectl wait --for=condition=ready pod -l app=open-webui --timeout=300s
+
+export OPENWEBUI_URL=$(kubectl get ingress open-webui-ingress -o jsonpath='{.status.loadBalancer.ingress[0].hostname}')
+aws elbv2 wait load-balancer-available --load-balancer-arns $(aws elbv2 describe-load-balancers --query 'LoadBalancers[?DNSName==`'"$OPENWEBUI_URL"'`].LoadBalancerArn' --output text)
+
+echo "Open WebUI is ready and available at: http://${OPENWEBUI_URL}"
+
+LoadBalancer Setup Time:
+
+The LoadBalancer typically takes 2-3 minutes to become fully active
+The URL will appear once the LoadBalancer is provisioned and healthy
+Open WebUI chat interface
+
+Selecting the model: Once Open WebUI loads, click "Select a model" in the header and choose ministral from the dropdown to start chatting.
+
+Try different prompts in the chat interface to test how the Ministral model responds.
