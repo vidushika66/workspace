@@ -1,0 +1,256 @@
+Agentic App
+In this module, you'll learn how to deploy intelligent agents using the Strands Agents SDK  on Amazon EKS. Unlike basic LLM applications, agents can remember past interactions, make decisions, and use tools, enabling richer, multi-turn experiences like customer support or task planning. Amazon EKS provides the scalable, resilient infrastructure these agents need to run in production, handling automatic scaling, pod restarts, and secure networking.
+
+Module overview
+This module guides you through building and deploying agentic AI systems, divided into two sequential sections:
+
+Deploying Strands Agents
+
+Build agents using Strands SDK
+Configure time and weather tools for location-based queries
+Connect models with tools using the Strands framework
+Deploy agents on Amazon EKS
+Testing the agents
+
+Query agents for time and weather information
+Test location-based functionality
+Interact with deployed agents
+Agentic execution flow
+The diagram below illustrates the end-to-end execution flow of our agent-enabled LLM system, including tool calls, reasoning loops, and final response generation.
+
+A fun illustration
+
+This diagram illustrates the key components of an agentic LLM assistant system with tool usage:
+
+Entry point: The interaction begins when a user submits a query to the Agentic Assistant.
+
+Reasoning loop: The assistant first sends a prompt (which may include a description of available tools) to the LLM to determine how to approach the task. If needed, it enters a loop where it uses tools to gather more context. This may repeat multiple times until a satisfactory result is reached.
+
+Tool usage: When additional data is needed, the assistant makes a call to a registered tool. The tool fetches information from an external data source (e.g., a database, web API, or internal service) and returns the result back to the assistant.
+
+LLM collaboration: After gathering all necessary tool results and context, the assistant may make another call to the LLM to generate a refined final response.
+
+Final response: The processed and complete answer is then returned to the user.
+
+By the end of this module, you'll understand how to design systems that intelligently combine LLMs and tools to provide responses to user queries.
+
+Start by building the agent with time and weather capabilities that can respond to location-based requests.
+
+Strands Fundamentals
+Strands Agents SDK takes a model-driven approach that simplifies agent creation and deployment. Compared with frameworks that require complex workflows, Strands uses the capabilities of modern models to plan, chain thoughts, call tools, and reflect. Like the two strands of DNA, Strands connects two core pieces of the agent together: the model and the tools.
+
+Strands is lightweight, production-ready, and model-agnostic. It integrates with the Model Context Protocol (MCP), allowing agents to connect with external services and maintain structured context across sessions. It also supports multi-agent collaboration, enabling advanced workflows where multiple agents can work together on complex tasks. Strands offers flexible multi-model support across providers like Amazon Bedrock, Anthropic, Llama, Ollama, and OpenAI through LiteLLM, and allows developers to define custom providers when needed. This adaptability ensures you can tailor your agent architecture to the best-fit model for your use case without rewriting core logic.
+
+At its core, Strands operates on these fundamental components:
+
+Model: The reasoning engine that processes natural language
+Tools: Functions that the agent can call to perform actions
+Prompt: Natural language instructions that define the agent's task and behavior
+The Strands agentic loop takes full advantage of how powerful LLMs have become and how well they can natively reason, plan, and adapt to tasks. Once the model completes its reasoning process, Strands returns the agent's final result, abstracting away the execution details and making it easier to build intelligent applications.
+
+Verifying the Model
+This lab uses the vLLM deployment from the Deploy the Model section. The model was deployed with tool calling support enabled, which is required for agent functionality.
+
+Verify the vLLM deployment is running:
+
+1
+2
+kubectl get pods -l model=mistral
+kubectl get svc vllm-serve-svc
+
+You should see the mistral pod in Running state and the vllm-serve-svc service with port 8000.
+
+If the vLLM deployment is not running, go back and complete the Deploy the Model section first.
+Key Configuration Parameters
+
+The deployed model includes specific arguments required for automatic function calling :
+
+--enable-auto-tool-choice: Enables the model to automatically generate tool calls when appropriate
+--tool-call-parser=mistral: Specifies the parser format for tool calls
+These parameters are essential for our agents to intelligently decide when and how to use the time and weather tools.
+
+In the following section, we'll connect to this inference endpoint to build our intelligent agents with tool-calling capabilities.
+Building the agent
+Let's build and deploy a Strands agent to the EKS cluster.
+
+You will see the following files in the IDE file browser:
+
+Strands agent files
+
+The main components are:
+
+strands-agent.py: The main Python file containing the agent implementation
+Dockerfile: Instructions for building the Docker image
+requirements.txt: Python dependencies needed for the agent
+vllm-deployment-agents.yaml: The Kubernetes manifest that deploys the agent container. You apply it later in this section.
+Code Overview
+Let's break down the core components of our time and weather agent built using the Strands SDK. These pieces demonstrate how language models, tools, and APIs work together to create intelligent behavior.
+
+Model Configuration: The foundation of our agent is the OpenAI-compatible model wrapper that connects to our Mistral model:
+model = OpenAIModel(
+    client_args={
+        "api_key": "xxxxxxxxxxxx",
+        "base_url": os.getenv("MODEL_ENDPOINT")
+    },
+    model_id=os.getenv("MODEL_ID"),
+    params={
+        "max_tokens": 1000,
+        "temperature": 0.7,
+    }
+)
+base_url: Points to our container running inside the Kubernetes cluster
+
+model_id: Served model alias exposed by the vLLM OpenAI-compatible API
+
+temperature: Controls response creativity (0.7 provides balanced creativity)
+
+Tool Functions: The agent's capabilities come from tool functions decorated with @tool. These allow the LLM to perform real-world actions:
+
+Time Tool
+@tool
+def current_time(location: str) -> str:
+    """Get the current time for a location."""
+    # Uses geopy to find coordinates
+    # TimezoneFinder to get timezone
+    # Returns formatted local time
+Weather Tool
+@tool
+def current_weather(location: str) -> str:
+    """Get the current weather for a location."""
+    # Uses Open-Meteo API for weather data
+    # Geocodes location to coordinates
+    # Returns temperature and conditions
+Agent Creation and FastAPI Integration: The Agent and FastAPI integration establishes a web API that exposes our intelligent agent through HTTP endpoints. The implementation creates an endpoint at /agent that processes incoming queries using both time and weather capabilities.
+@app.post("/agent")
+async def agent_endpoint(request: QueryRequest):
+    """Endpoint that uses time and weather agent"""
+    agent = Agent(model=model, tools=[current_time, current_weather])
+    response = agent(request.query)
+
+    return {
+        "status": "success",
+        "response": response
+    }
+Stateless Processing: Creates a new agent instance for each request, ensuring clean and independent processing of queries without maintaining state between requests.
+
+Automated Tool Integration: Connects the language model with time and weather tools, letting the agent intelligently decide when to use each tool based on query context.
+
+API Structure: Delivers standardized JSON responses, making it reliable and maintainable through a RESTful interface.
+
+Build and Deploy Agent
+The ECR repository for this module has already been created. Retrieve its URI:
+
+1
+2
+3
+# Get the pre-provisioned ECR repository URI
+export ECR_REPO=$(aws ecr describe-repositories --repository-names strands-weather-agent --query 'repositories[0].repositoryUri' --output text)
+echo "Your ECR repository URI is: $ECR_REPO"
+
+Next, let's build the container image and push it to ECR:
+
+1
+2
+3
+4
+5
+6
+7
+8
+9
+10
+11
+# Authenticate to your ECR registry
+aws ecr get-login-password --region $AWS_REGION | docker login --username AWS --password-stdin $(echo $ECR_REPO | cut -d'/' -f1)
+
+# Build the container image
+docker build -t strands-weather-agent 200-strands-agent
+
+# Tag the image with the ECR repository URI
+docker tag strands-weather-agent:latest $ECR_REPO:latest
+
+# Push the image to ECR
+docker push $ECR_REPO:latest
+
+With the container image published in ECR, a deployment manifest that uses this image is pre-staged in your IDE at 200-strands-agent/vllm-deployment-agents.yaml. It references the $ECR_REPO variable, which is substituted at apply time. Review it:
+
+1
+cat 200-strands-agent/vllm-deployment-agents.yaml
+
+Apply the manifest to deploy the agent:
+
+1
+2
+3
+4
+# Set the environment variable for envsubst
+export ECR_REPO=$(aws ecr describe-repositories --repository-names strands-weather-agent --query 'repositories[0].repositoryUri' --output text)
+
+envsubst < 200-strands-agent/vllm-deployment-agents.yaml | kubectl apply -f -
+
+Wait for the pod to become ready:
+
+1
+kubectl wait pods --for=jsonpath='{.status.phase}'=Running -l app=strands-weather-agent --timeout=300s
+
+Next, test the agent in action.
+Agent in Action
+Once you've deployed your Strands agent on Amazon EKS, you'll want to test its functionality. This section covers how to interact with your agent and verify that it's working correctly.
+
+After deploying your Strands agent on Amazon EKS, test its functionality by port forwarding the service to your local machine:
+
+Run this command in a separate terminal tab or window, as it will block the current terminal session.
+1
+kubectl port-forward svc/strands-weather-agent 8080:80
+
+This command maps your local port 8080 to port 80 of the strands-weather-agent service.
+
+Send queries
+Use the following curl commands to query the agent:
+
+1
+2
+3
+4
+curl -s -X POST http://localhost:8080/agent \
+  -H "Content-Type: application/json" \
+  -d '{"query": "What time is it in Dallas?"}' \
+  | jq -r '.response.message.content[0].text'
+
+1
+2
+3
+4
+curl -s -X POST http://localhost:8080/agent \
+  -H "Content-Type: application/json" \
+  -d '{"query": "What is the weather in Denver?"}' \
+  | jq -r '.response.message.content[0].text'
+
+You might be curious about how the request flow works and why the model gets invoked twice. When you send a query to the agent, it may appear that a single response is generated, but behind the scenes, two separate model calls are occurring. Here's the process:
+
+First call: The LLM receives the user's query and decides which tool (e.g., weather or time) to use. Instead of responding directly, it returns a structured tool call for the agent to execute.
+Second call: Once the tool returns factual data, the LLM is called again to generate a conversational and informative reply using that data.
+This strategy separates reasoning from response generation, giving your agent both intelligent behavior and natural language capabilities.
+
+Don't forget to stop port forwarding by pressing Ctrl+C in the terminal where it's running.
+Wrapping up
+You've now:
+
+Deployed your Strands agent on Amazon EKS
+Interacted with the agent
+Observed real-time tool invocation through logs
+You built an agent with the Strands SDK on Amazon EKS that pairs a language model with time and weather tools. Even without persistent memory, it shows how an agent can call external tools to answer questions the model could not handle on its own.
+Cleanup
+Congratulations on completing the Agentic AI on EKS Module! Now it's time to clean up the resources we deployed during this session.
+
+Clean up Kubernetes Resources
+First, let's remove the Kubernetes resources we created:
+
+1
+2
+3
+# Delete the Strands Agent Service and Deployment
+kubectl delete service strands-weather-agent -n default
+kubectl delete deployment strands-weather-agent -n default
+
+This removes both the Strands agent service and deployment from your EKS cluster.
