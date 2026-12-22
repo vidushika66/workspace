@@ -1,0 +1,101 @@
+Deploy RayService
+Deploying KubeRay Operator and RayService
+While Ray can be deployed directly on Kubernetes using basic resources like Deployments and Services, KubeRay Operator  provides significant advantages for production environments:
+
+Zero-downtime upgrades for model updates
+High availability through external Redis for Global Control Service
+Automated cluster lifecycle management
+Native Kubernetes integration with custom resources
+Simplified scaling and monitoring
+This section deploys the KubeRay Operator, which provides Kubernetes custom resource definitions (CRDs) for Ray clusters, followed by deploying a RayService configuration that sets up the serving infrastructure for our vLLM system on Amazon EKS.
+
+For additional deployment patterns and architectures for AI workloads on EKS, refer to our AI on EKS patterns guide .
+
+Deploy the KubeRay Operator
+The KubeRay Operator manages Ray resources in Kubernetes. We'll use Helm to deploy it.
+
+1
+2
+3
+4
+5
+6
+7
+8
+# Add the Ray Helm repository
+helm repo add kuberay https://ray-project.github.io/kuberay-helm/
+
+# Install the KubeRay Operator
+helm install kuberay-operator kuberay/kuberay-operator --version 1.1.0
+
+# Verify the operator deployment
+kubectl wait pods --for=jsonpath='{.status.phase}'=Running -l app.kubernetes.io/name=kuberay-operator --timeout=300s
+
+You should see output similar to this, indicating the operator is running:
+
+"kuberay" has been added to your repositories
+NAME: kuberay-operator
+LAST DEPLOYED: Thu Sep 11 18:12:38 2025
+NAMESPACE: default
+STATUS: deployed
+REVISION: 1
+TEST SUITE: None
+pod/kuberay-operator-78cb88fb88-zlnk7 condition met
+Create and Apply the RayService Configuration
+Now we'll apply our RayService configuration. The manifest loads the model directly from Amazon S3 using Ray Serve LLM's model_source, so first substitute your account-specific bucket name into the manifest, then apply it:
+
+1
+2
+3
+4
+5
+6
+# Set the bucket that holds the model weights (the same bucket used in earlier modules)
+export AWS_ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
+export S3_BUCKET_NAME="genai-models-${AWS_ACCOUNT_ID}"
+
+# Substitute ${S3_BUCKET_NAME} and apply the pre-staged RayService (uses the official Ray LLM container image)
+envsubst < 800-ray/ray-vllm-service.yaml | kubectl apply -f -
+
+If the Ray worker pod stays in Pending state, the GPU node is likely still occupied by the standalone vLLM deployment from earlier modules. Run the cleanup commands on the Inference Frameworks landing page to free the GPU.
+Monitor the Deployment
+After deploying the RayService, we need to monitor the deployment process. It may take a few minutes for the instances to become ready and for the pods to transition to a running state.
+
+1
+kubectl wait --for=jsonpath='{.status.serviceStatus}'=Running rayservice/vllm --timeout=600s
+
+This waits for the RayService's serviceStatus to reach Running, which happens after the head and worker pods are Ready and the Serve application has finished deploying.
+
+Monitor EKS Auto Mode Node Scaling
+
+
+Understanding the RayService Configuration
+Let's break down the key components of our RayService YAML:
+
+Head Node Configuration
+The head node manages the Ray cluster, orchestrating tasks like scheduling, task execution, and communication between worker nodes:
+
+Resources: Requests 500m CPU and 4Gi memory, with limits of 1 CPU and 6Gi memory
+Volume Mounts: A Ray logs volume (/tmp/ray)
+Node Selector: Targets the GPU node pool
+Worker Node Configuration
+Worker nodes perform the actual computational tasks, particularly model inference:
+
+Scaling: Fixed at 1 worker (minReplicas: 1, maxReplicas: 1)
+Resources: Requests 2 CPUs and 20Gi memory with limits of 3 CPUs and 22Gi memory
+Volume Mounts: A Ray logs volume (/tmp/ray) and a shared-memory volume (/dev/shm)
+Node Selector: Targets the GPU node pool
+Workshop configuration: In this workshop, the Ray head and worker are co-located on the GPU instance. For production deployments, we recommend distributing them: run head nodes on cost-effective general-purpose instances and worker nodes on dedicated GPU instances.
+
+Common Configuration Elements
+Both head and worker nodes share several important configurations:
+
+Docker Image: Both use the official Ray LLM container image (rayproject/ray-llm:2.56.1-py312-cu130) optimized for Ray and vLLM workloads, which includes:
+
+Ray 2.56.1 with GPU support and the serve and llm extras
+vLLM for efficient model inference
+Python 3.12 environment with CUDA 13.0 dependencies
+boto3/awscli for pulling the model from S3
+No custom build required - ready to use from the public registry
+Model source: Both node types run the Serve application defined in serveConfigV2, which sets model_source to the S3 path of the model. Ray Serve LLM downloads the weights from S3 when the application starts, so no local copy is required.
+
