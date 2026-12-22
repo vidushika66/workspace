@@ -1,0 +1,142 @@
+Run Benchmarks
+This section covers how to measure and optimize the performance of our LLM inference workloads running on Amazon EKS. Rather than guessing whether our deployment is "fast enough," we'll use a systematic approach: measure a baseline, identify bottlenecks, apply targeted optimizations, and verify the impact with data.
+
+Key Metrics
+Before benchmarking, let's understand the three metrics that matter most for LLM inference performance:
+
+TTFT (Time to First Token): How long until the user sees the first word of the response. This includes request queuing, prompt processing (prefill), and network latency. Lower is better for interactive applications.
+
+ITL (Inter-Token Latency), also called TPOT (Time Per Output Token): The average time between each generated token during decoding. This determines how "smooth" the streaming response feels. Lower means faster text generation.
+
+TPS (Tokens per Second): The total system throughput across all concurrent requests. This is the key metric for capacity planning: how many tokens can your deployment produce per second under load?
+
+Tools
+We'll use inference-perf , an open-source, model-server-agnostic benchmarking tool that runs as a Kubernetes Job. It sends controlled traffic patterns to your inference endpoint and reports detailed latency percentiles and throughput metrics. Results are saved to S3 for comparison.
+
+The benchmarking scenarios are packaged as a Helm chart included in this workshop, making it easy to run repeatable tests with different configurations.
+
+Module Overview
+This module guides you through four sequential steps:
+
+Setting Up the Benchmarking Environment
+
+Verify prerequisites and configure environment variables
+Prepare the benchmarking Helm chart
+Engine Metrics Dashboard
+
+Deploy a Grafana dashboard that visualizes vLLM engine internals
+Learn what each panel measures and how to read them together
+Establishing a Performance Baseline
+
+Run a baseline benchmark with zero contention
+Run a saturation test to find the throughput ceiling
+Identify the saturation point for the current configuration
+Start by setting up the benchmarking environment.
+Setup
+This section prepares the environment for running inference benchmarks against our vLLM deployment.
+
+Environment Variables
+Set up the environment variables that will be used across all benchmark scenarios:
+
+1
+2
+3
+4
+5
+# Set up environment variables
+export AWS_ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
+export S3_BUCKET_NAME="genai-models-${AWS_ACCOUNT_ID}"
+
+echo "S3 Bucket: $S3_BUCKET_NAME"
+
+Deploy Mistral Model using vLLM
+If you completed the Serve Model module, the model should already be running. Verify the deployment by checking the pods:
+
+1
+2
+3
+4
+5
+# Check that the vLLM pod is running
+kubectl get pods -l model=mistral
+
+# Verify the service is available
+kubectl get svc vllm-serve-svc
+
+You should see the mistral pod in Running state and the vllm-serve-svc service with port 8000.
+
+If you don't see the Mistral pod, click here for the deployment steps.
+Benchmark Chart
+The benchmarking Helm chart is pre-staged in your IDE at 300-benchmarking/benchmark-charts. It packages inference-perf  as a Kubernetes Job with pre-configured scenarios, which you'll install in the next section.
+
+Inspect the chart's default configuration, which defines the benchmark scenario, target vLLM endpoint, and model:
+
+1
+cat 300-benchmarking/benchmark-charts/values.yaml
+
+Verify Connectivity
+Let's do a quick connectivity test to make sure we can reach the vLLM endpoint from within the cluster:
+
+1
+2
+kubectl exec deployment/mistral -- \
+  curl -s http://vllm-serve-svc.default.svc.cluster.local:8000/v1/models
+
+You should see a JSON response listing the available model. This confirms that the vLLM service is reachable and ready to receive benchmark traffic.
+
+Next Steps
+With the environment ready, we'll now deploy a Grafana dashboard that visualizes vLLM engine internals so you can observe how the inference server behaves while benchmarks generate load.
+Engine Metrics Dashboard
+This section deploys a Grafana dashboard that visualizes vLLM engine internals while benchmarks generate load. Client-side metrics from inference-perf (TTFT, TPOT, TPS) tell us what the user experiences, but engine-side metrics tell us why the server behaves the way it does. Understanding both sides is essential for diagnosing bottlenecks and validating optimizations.
+
+Deploy the Dashboard
+Create the ConfigMap from the dashboard JSON and apply the GrafanaDashboard custom resource:
+
+1
+2
+3
+4
+5
+kubectl create configmap vllm-benchmarking-dashboard-config \
+  --from-file=vllm-benchmarking-dashboard.json=300-benchmarking/vllm-benchmarking-dashboard.json \
+  -n monitoring
+
+kubectl apply -f 300-benchmarking/vllm-benchmarking-dashboard-cr.yaml
+
+Verify the dashboard resource is created:
+
+1
+kubectl get grafanadashboard vllm-benchmarking-dashboard -n monitoring
+
+Accessing the Dashboard
+Retrieve the Grafana URL and open it in your browser:
+
+1
+2
+export GRAFANA_URL=$(kubectl get ingress grafana-ingress -n monitoring -o jsonpath='{.status.loadBalancer.ingress[0].hostname}')
+echo "Your Grafana URL is: http://${GRAFANA_URL}"
+
+In Grafana, navigate to Dashboards > monitoring > vLLM Benchmarking Engine Metrics. At the top of the dashboard, select your model from the model_name dropdown. The dashboard will be empty until benchmarks run, but you can keep this tab open to observe data as it arrives.
+
+If you return to this dashboard after running benchmarks and it appears empty, change the time range in the top-right corner to Last 15 minutes or Last 30 minutes to see previously generated metrics.
+Understanding the Panels
+The dashboard contains 17 panels organized into five categories. Here's a quick reference for the key panels you'll use during benchmarking:
+
+Category	Panel	What it tells you
+Latency	Time To First Token	Responsiveness. Spikes when the server queues requests
+Latency	Time Per Output Token	Decode smoothness. Rises when GPU is overloaded
+Latency	E2E Request Latency	Total request duration (queue + prefill + decode)
+Throughput	Token Throughput	Tokens/sec produced. Plateaus at GPU compute ceiling
+Throughput	Success Requests/min	Whether the server keeps up with offered load
+Engine State	Request Queue Time	Direct saturation signal. Zero means GPU is keeping up
+Engine State	Cache Utilization	KV cache memory pressure. High = approaching concurrency limit
+Engine State	Scheduler State	Running vs. waiting vs. swapped request counts
+Full panel reference (all 17 panels)
+How to Read the Panels Together
+These panels tell a connected story: requests arrive → queue → prefill → decode → complete. When healthy, queue time stays near zero and latency is flat. When the server saturates, waiting requests appear, queue time spikes, and TTFT degrades.
+
+In the next sections, you will run benchmarks that exercise this full chain and see the panels react in real time.
+
+Next Steps
+With the dashboard deployed and an understanding of what each panel measures, we'll now run the baseline benchmarks and observe the engine behavior under load.
+
