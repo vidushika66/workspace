@@ -1,0 +1,23 @@
+Customize Model
+Model customization covers a range of techniques for adapting a foundation model to your use case. In this chapter you'll explore two key approaches: fine-tuning and Retrieval-Augmented Generation (RAG), both running on Amazon EKS.
+
+Prerequisites
+This module requires the Getting Started section (EKS cluster with GPU capacity available).
+What you'll learn
+Choose a fine-tuning strategy (Full, LoRA, QLoRA, DPO), train a LoRA adapter on EKS, and serve it with vLLM
+Compare base model and fine-tuned outputs
+Build a RAG pipeline with Amazon S3 Vectors and deploy it on EKS
+Create a Gradio interface for querying the RAG application
+Module structure
+Section	Description
+Fine-Tuning on EKS	Learn fine-tuning strategies, train a LoRA adapter, deploy and test it
+RAG on Amazon EKS	Build a RAG pipeline with S3 Vectors, deploy a document processor, and serve via Gradio
+Choosing a customization approach
+Each approach addresses a different type of gap between the base model and your requirements:
+
+Approach	Best when
+Prompt engineering	The model already has the knowledge and capability; you just need to shape the output
+Retrieval-Augmented Generation (RAG)	The model lacks specific knowledge (proprietary docs, recent facts, data that changes)
+Fine-tuning	The model lacks a behavior (consistent format, tone, domain reasoning) that prompts can't reliably enforce, or prompt length is driving cost
+A common progression is to start with prompt engineering, add RAG when the gap is knowledge, and fine-tune when the gap is behavior. These techniques can be combined; a fine-tuned model can also retrieve context at inference time.
+
