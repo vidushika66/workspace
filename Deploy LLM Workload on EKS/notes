@@ -1,0 +1,296 @@
+Deploy the Model
+Why vLLM?
+vLLM  is one of several popular, open-source inference and serving engines specifically designed to optimize the performance of generative AI applications through more efficient GPU memory utilization.
+
+Key Benefits of vLLM
+Superior Performance
+
+Up to 24x higher throughput compared to standard PyTorch implementations
+Continuous batching for optimal GPU utilization
+Optimized CUDA kernels for faster inference speeds
+Efficient Memory Management with PagedAttention
+
+Reduces GPU memory usage by up to 60%
+Dynamic memory allocation for KV cache
+Enables larger batch sizes and longer sequences
+Production-Ready Architecture
+
+OpenAI-compatible API server for easy integration
+Distributed inference with tensor parallelism
+Built-in streaming responses and request scheduling
+While vLLM is not mandatory for running generative AI applications, these advantages make it a good fit for production deployments. Alternative inference engines like TensorRT-LLM can also be used for running generative AI models. Although this workshop implements vLLM, the concepts and techniques covered are applicable to other inference engines as well.
+
+For detailed performance benchmarks and technical insights, you can refer to vLLM's latest performance update .
+
+In the next section, we'll demonstrate how to deploy a Mistral-based LLM using vLLM on an Amazon EKS cluster.
+**********************************************************************************************************************************************************************
+vLLM Configuration
+Model and Weights
+For this session, we will use the Ministral-3-8B-Instruct-2512 model . The model and weights have already been uploaded to an S3 bucket (to save time during the workshop).
+
+First, let's set up the environment variables and explore the model files directly in S3:
+
+1
+2
+3
+4
+5
+6
+7
+8
+9
+# Set up environment variables for your deployment
+# AWS_REGION is already set in the workshop environment
+# Get the account ID and construct the S3 bucket name
+export AWS_ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
+export S3_BUCKET_NAME="genai-models-${AWS_ACCOUNT_ID}"
+
+echo "AWS Account ID: $AWS_ACCOUNT_ID"
+echo "AWS Region: $AWS_REGION"
+echo "S3 Bucket: $S3_BUCKET_NAME"
+
+Explore the model files stored in S3:
+
+1
+2
+# List the model files in the S3 bucket
+aws s3 ls s3://${S3_BUCKET_NAME}/Ministral-3-8B-Instruct-2512/ --recursive
+
+You should see output similar to:
+
+2026-02-16 00:41:04          0 Ministral-3-8B-Instruct-2512/
+2026-02-16 01:03:09      20311 Ministral-3-8B-Instruct-2512/README.md
+2026-02-16 01:03:09       2361 Ministral-3-8B-Instruct-2512/SYSTEM_PROMPT.txt
+2026-02-16 01:03:09       1903 Ministral-3-8B-Instruct-2512/config.json
+2026-02-16 01:03:10 10420633176 Ministral-3-8B-Instruct-2512/consolidated.safetensors
+2026-02-16 01:03:09        131 Ministral-3-8B-Instruct-2512/generation_config.json
+2026-02-16 01:03:09     103195 Ministral-3-8B-Instruct-2512/model.safetensors.index.json
+2026-02-16 01:03:09       1185 Ministral-3-8B-Instruct-2512/params.json
+2026-02-16 01:03:09        976 Ministral-3-8B-Instruct-2512/processor_config.json
+2026-02-16 01:03:09   16753777 Ministral-3-8B-Instruct-2512/tekken.json
+2026-02-16 01:03:10   17077402 Ministral-3-8B-Instruct-2512/tokenizer.json
+2026-02-16 01:03:09      21168 Ministral-3-8B-Instruct-2512/tokenizer_config.json
+The model is stored in S3 under the path s3://${S3_BUCKET_NAME}/Ministral-3-8B-Instruct-2512/.
+
+consolidated.safetensors:
+
+This is the main model weights file using the SafeTensors format
+SafeTensors is a safe and efficient format for storing tensors, designed as a safer alternative to Python's pickle format
+It offers better security and faster loading times compared to traditional .bin or .pt (PyTorch) files
+The 'consolidated' prefix indicates that all model weights are combined into a single file
+params.json:
+
+Contains the model's configuration parameters
+Includes architectural details like number of layers, attention heads, and other hyperparameters
+Essential for reconstructing the model's architecture during loading
+tokenizer.json:
+
+The tokenizer file that handles text preprocessing
+Converts raw text into tokens that the model can understand
+Contains the vocabulary and rules for text tokenization
+Format	Key Advantages	Common Use Cases
+SafeTensors (.safetensors)	- Modern, security-focused format by HuggingFace
+- Zero-copy loading for better memory efficiency
+- Fast loading speed and good layout control
+- No file size limitations
+- Supports Bfloat16 precision	- Ideal for production deployments
+- Large model deployments
+PyTorch (.pt/.pth)	- Native PyTorch serialization format
+- Widely used in research and production
+- Flexible architecture storage
+- Supports multiple precision types
+- Popular in academic and research environments	- Research and development
+- Academic environments
+- Note: Security considerations needed
+TensorFlow SavedModel	- Complete model saving format for TensorFlow
+- Contains model architecture and weights
+- Production-ready format
+- Good layout control and optimization
+- Supports Bfloat16 and various precisions	- Standard TensorFlow deployments
+- Production environments
+HDF5 (.h5)	- Hierarchical Data Format
+- Cross-platform compatibility
+- Widely supported in deep learning
+- Efficient for large datasets
+- Popular in TensorFlow/Keras ecosystem	- Research and production
+- Deep learning frameworks
+- Large dataset handling
+Deploying the Model
+To deploy the model, we will use a vanilla Kubernetes service and deployment. This deployment uses Run:ai Model Streamer for efficient model loading directly from S3, eliminating the need for Persistent Volumes (PV) or Persistent Volume Claims (PVC).
+
+Benefits of Run:ai Model Streamer
+Run:ai Model Streamer provides several key advantages for loading large language models:
+
+Direct S3 Access: Streams model weights directly from S3 without requiring local storage
+Faster Startup: Eliminates the need to copy entire models to local storage before starting inference
+Cost Efficiency: Reduces storage costs by avoiding duplicate model copies
+Scalability: Enables rapid scaling without storage provisioning delays
+Concurrent Loading: Supports concurrent model loading with configurable concurrency levels
+Customize the deployment manifest with your S3 bucket, then apply it:
+
+1
+2
+3
+4
+5
+6
+7
+8
+# Use envsubst to replace the S3 bucket placeholder with your actual bucket name
+envsubst < 100-vllm/vllm-deployment.yml > /tmp/vllm-temp.yml && mv /tmp/vllm-temp.yml 100-vllm/vllm-deployment.yml
+
+# Verify the substitution worked
+cat 100-vllm/vllm-deployment.yml | grep -A 2 "model=s3://"
+
+# Apply the deployment
+kubectl apply -f 100-vllm/vllm-deployment.yml
+
+Note: This deployment uses AWS Deep Learning Containers with vLLM and Run:ai Model Streamer for direct S3 model loading. No Persistent Volumes or Persistent Volume Claims are required, as the model is streamed directly from S3 storage.
+
+Observing EKS Auto Mode Node Scaling
+Since this deployment requires GPU nodes, EKS Auto Mode will automatically provision a new GPU-enabled node if one doesn't already exist from the previous section. You can check if GPU nodes are available:
+
+1
+2
+# Check for existing GPU nodes
+kubectl wait node --for=condition=Ready -l karpenter.sh/nodepool=gpu
+
+If no GPU nodes exist, EKS Auto Mode will provision one automatically when the pod is scheduled. Node provisioning time varies based on instance type and availability, but typically completes within a few minutes.
+
+Monitoring the Deployment
+Wait for the pod to become ready, then check the logs from the model loading process:
+
+1
+2
+# Wait for the pod to be ready, then show the most recent logs
+kubectl wait --for=condition=Ready pod -l model=mistral --timeout=300s && kubectl logs -l model=mistral --tail=50
+
+You should see output similar to:
+
+...
+(APIServer pid=10) INFO:     Started server process [10]
+(APIServer pid=10) INFO:     Waiting for application startup.
+(APIServer pid=10) INFO:     Application startup complete.
+(APIServer pid=10) INFO:     10.0.25.184:51448 - "GET /health HTTP/1.1" 200 OK
+(APIServer pid=10) INFO:     10.0.25.184:35166 - "GET /health HTTP/1.1" 200 OK
+Loading the Ministral-3-8B model into GPU memory takes a few minutes. When you see the Application startup complete. and repeated GET /health HTTP/1.1" 200 OK lines above, the model is ready to serve requests.
+***********************************************************************************************************************************************************************
+Test the Model
+This guide demonstrates how to interact with the Mistral LLM model that we deployed using vLLM in the previous section.
+
+Setting Up Port Forwarding
+To access the model service from your local machine, you need to set up port forwarding from the Kubernetes service to your local environment:
+
+1
+kubectl port-forward svc/vllm-serve-svc 8000:8000
+
+This command forwards traffic from your local port 8000 to port 8000 of the vllm-serve-svc service running in your Kubernetes cluster. Keep this terminal window open while testing the model.
+
+Testing with a Simple Completion Request
+You can test the deployed model by sending a completion request using curl. Open a new terminal window and execute the following command:
+
+1
+2
+3
+curl -s http://localhost:8000/v1/completions \
+  -H "Content-Type: application/json" \
+  -d "{\"model\": \"ministral\",\"prompt\": \"San Francisco is a city that has\",\"max_tokens\": 7,\"temperature\": 0}" | jq
+
+The response should look similar to this:
+
+{
+  "id": "cmpl-a297664fa95d94f0",
+  "object": "text_completion",
+  "created": 1771357906,
+  "model": "ministral",
+  "choices": [
+    {
+      "index": 0,
+      "text": " a lot of history and culture.",
+      "logprobs": null,
+      "finish_reason": "length",
+      "stop_reason": null,
+      "token_ids": null,
+      "prompt_logprobs": null,
+      "prompt_token_ids": null
+    }
+  ],
+  "service_tier": null,
+  "system_fingerprint": null,
+  "usage": {
+    "prompt_tokens": 8,
+    "total_tokens": 15,
+    "completion_tokens": 7,
+    "prompt_tokens_details": null
+  },
+  "kv_transfer_params": null
+}
+Deploy Open WebUI Application
+Deploy Open WebUI , a feature-rich, self-hosted web interface that serves as your gateway to interacting with Large Language Models (LLMs). This deployment will provide an intuitive and powerful interface to engage with our previously deployed Ministral-3-8B-Instruct-2512 model on EKS.
+
+Deploy Open WebUI Application
+You can review the content of the manifest:
+
+1
+cat 100-vllm/openwebui.yml
+
+Apply the Open WebUI deployment:
+
+1
+kubectl apply -f 100-vllm/openwebui.yml
+
+Access the Application
+Wait for the pod to become ready and the LoadBalancer to be provisioned, then get the application URL:
+
+1
+2
+3
+4
+5
+6
+7
+# Wait for the Open WebUI pod to be ready
+kubectl wait --for=condition=ready pod -l app=open-webui --timeout=300s
+
+export OPENWEBUI_URL=$(kubectl get ingress open-webui-ingress -o jsonpath='{.status.loadBalancer.ingress[0].hostname}')
+aws elbv2 wait load-balancer-available --load-balancer-arns $(aws elbv2 describe-load-balancers --query 'LoadBalancers[?DNSName==`'"$OPENWEBUI_URL"'`].LoadBalancerArn' --output text)
+
+echo "Open WebUI is ready and available at: http://${OPENWEBUI_URL}"
+
+LoadBalancer Setup Time:
+
+The LoadBalancer typically takes 2-3 minutes to become fully active
+The URL will appear once the LoadBalancer is provisioned and healthy
+openwebui-app
+
+Try typing different prompts in the chat interface and see how the model responds. Try different questions to test the capabilities of the Mistral model.
+
+Conclusion
+In this session, we have:
+
+*Learned about downloading model weights to Amazon S3
+*Deployed a Mistral LLM model using vLLM with AWS Deep Learning Containers and Run:ai Model Streamer
+*Tested the deployed model by sending an inference request to the service and deployed Open WebUI to interact with the model
+**Observability**
+This section covers how to implement end-to-end observability for LLM inference workloads running on Amazon EKS, focusing on key metrics that help you understand model performance, resource utilization, and system health.
+
+Module Overview
+This module guides you through exploring and implementing GPU and LLM inference monitoring, divided into three sequential sections:
+
+Deploy the Observability Stack
+
+Understand the deployed monitoring components
+Review Prometheus and Grafana architecture
+Configure Grafana Operator
+Deploy NVIDIA DCGM exporter
+NVIDIA DCGM Dashboard
+
+Verify exporter functionality
+Prepare for dashboard visualization
+vLLM Metrics Dashboard
+
+Implement vLLM-specific metrics collection
+Create custom performance dashboards
+Track token generation and latency metrics
+Monitor inference queue and processing times
+Start by exploring the observability stack already deployed in our cluster, which provides the foundation for our GPU and LLM inference monitoring.
