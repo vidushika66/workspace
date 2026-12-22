@@ -1,0 +1,45 @@
+Ray Serve
+This module runs LLM inference on Amazon EKS with Ray Serve for distributed serving and vLLM for memory-efficient generation. You deploy a model that scales across the cluster as load changes.
+
+What You'll Build
+Overview Diagram
+
+Building on the workshop architecture from earlier sections, this Ray-based inference setup adds the S3 CSI Driver as an EKS-managed add-on to provide object storage access for model artifacts.
+
+AWS S3 Mount Point CSI Driver
+The Amazon S3 Mount Point CSI Driver  is an EKS managed add-on that integrates with EKS to provide object storage access, which is crucial for GenAI workloads. The CSI Driver implements the Container Storage Interface (CSI) specification to mount S3 buckets as filesystems in our Kubernetes cluster using Mountpoint for Amazon S3 .
+
+To check the status of S3 Mount Point CSI Driver components:
+
+1
+kubectl get pods -n kube-system -l app.kubernetes.io/name=aws-mountpoint-s3-csi-driver
+
+In this module, you will:
+
+Deploy the Ministral-3-8B-Instruct-2512  model using RayServe and vLLM.
+Set up a vLLM Python application with FastAPI-based serving logic for efficient model inference.
+Use Ray's autoscaling features with NVIDIA instances to optimize performance.
+Configure environment settings and scaling parameters for model serving.
+Deploy Open WebUI, a user-friendly interface for interacting with your LLM.
+Architecture Overview
+The high-level architecture of the inference solution:
+
+rayserve-architecture
+
+This diagram illustrates the key components of our LLM inference system:
+
+Entry Point: A chat virtual assistant application sends requests to the inference service.
+
+Orchestration: The core of the system runs on Amazon EKS, managed by EKS Auto Mode for dynamic scaling.
+
+Compute Resources: The Ray Head Pod and Ray Worker Pod run together on the workshop's g6e.xlarge GPU instance. The worker includes:
+
+The Ministral-3-8B-Instruct-2512 model replica with vLLM
+NVIDIA device plugin to enable Kubernetes to recognize and schedule GPU resources on nodes
+Storage and Container Management: The system integrates with Amazon Elastic Container Registry (Amazon ECR) for container management and Amazon S3 object storage.
+
+Why Ray Serve?
+Ray  is one of several popular, open-source frameworks for building and managing generative AI applications. Ray Serve  is the Ray component used for building and serving inference APIs.
+
+Ray is not strictly required for building and managing generative AI applications. There are other frameworks such as Kubeflow  and MLflow  that can be used to build and manage generative AI applications. While the workshop implementation uses Ray, the concepts and techniques discussed here can be applied to other frameworks as well.
+
