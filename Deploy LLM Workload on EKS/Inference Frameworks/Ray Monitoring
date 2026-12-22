@@ -1,0 +1,186 @@
+Ray Monitoring
+Your model is serving requests, but nothing yet tells you whether it's fast enough for the people using it, what's slowing it down, or whether the GPU is the bottleneck.
+
+This section wires up the metrics that answer those questions, pushes real traffic through the deployment, and reads the results in Grafana. Work the dashboards in one direction: start on the overview that covers the whole request path, find the layer that's holding things up, then open that layer's own dashboard.
+
+Collecting the Metrics
+Ray reports cluster, node, and Ray Serve metrics on its metrics ports, and Ray Serve LLM publishes the vLLM engine metrics (token-level timing such as time to first token) through those same ports. A single set of PodMonitor resources tells Prometheus which head and worker pods to scrape, so the Ray and vLLM metrics are collected together. Review the manifest:
+
+1
+cat 800-ray/ray-podmonitor.yaml
+
+The head monitor names three ports because Ray publishes core, autoscaler, and dashboard metrics on separate ports, and Prometheus only finds a port that is named. This is Ray's published PodMonitor from its Prometheus guide , used unchanged.
+
+podMetricsEndpoints[].port resolves against the container ports a pod declares, so a name that appears in no pod spec produces no scrape target and no error. The RayService in this module declares as-metrics and dash-metrics on the head container for this reason. If you write your own ports: list on a Ray head container, it replaces KubeRay's defaults, so anything a PodMonitor needs has to be in it.
+
+Apply it:
+
+1
+kubectl apply -f 800-ray/ray-podmonitor.yaml
+
+Confirm the PodMonitors are registered:
+
+1
+kubectl get podmonitor -n monitoring | grep ray
+
+The Grafana dashboards themselves are already provisioned for you. Verify they exist:
+
+1
+kubectl get grafanadashboards -n monitoring | grep -E 'ray|inference'
+
+Accessing Grafana
+Grafana ingress not deployed yet? Deploy it here
+
+
+Make sure that you still have the Grafana URL
+Open Grafana and get to the dashboard now, before generating any load, so it is already on screen when traffic starts:
+
+Copy the Grafana URL printed by the block above, open it in a browser tab, and sign in with the admin credentials it printed alongside.
+In the left menu choose Dashboards.
+Expand monitoring folder and select Ray Serve Inference Overview.
+Leave the time range at its default of Last 30 minutes.
+Keep this tab open for the rest of the section. It will look mostly empty right now because nothing has sent the model any traffic yet.
+
+Do not widen the time range. Over a longer window the load period compresses into a narrow spike and the shapes you are about to look for become unreadable.
+
+Generating Load
+An idle deployment draws empty graphs, so you need traffic first. You send it in two shapes: a handful of chat prompts, then a burst of concurrent requests. Each one shows something the other misses.
+
+Interact with the Model
+Make sure you have the Open WebUI URL
+Open the Open WebUI URL and send the four prompts below one at a time. They vary in prompt and response length, which changes the timing you will read shortly.
+
+Use the copy button at the right of each block rather than selecting the text by hand. Open WebUI's message box understands formatting, so hand-selected text arrives wrapped in a code block, while the copy button sends plain text.
+
+A short question with a short answer:
+
+1
+What is Amazon EKS?
+
+A short question with a long answer:
+
+1
+Write a 500 word explanation of how attention works in transformer models.
+
+A longer question with a long answer:
+
+1
+Summarize the main tradeoffs between renting and buying a home, then give three questions someone should ask themselves before deciding. Aim for 400 words.
+
+Send the last one as a follow-up in the same conversation, so the model receives the previous exchange as context and the prompt is far longer than what you typed:
+
+1
+Now rewrite that summary for someone who has never rented before.
+
+Send a few more messages if you like, aiming for roughly ten requests in total.
+
+Switch to your Grafana tab, wait up to a minute for the metrics to be scraped, and refresh. The top row, User experience, should have data in every panel. The Queueing and concurrency row below it stays flat until you apply concurrent load in the next step.
+
+Apply Concurrent Load
+A single chat user never has more than one request in flight, so nothing queues. To see queueing you have to force concurrent requests. This module caps the vLLM engine at four requests at a time (max_num_seqs: 4), and Ray Serve hands at most five at a time to a replica (max_ongoing_requests: 5), so more than five arriving together will wait somewhere visible.
+
+Forward the Serve port, and leave this terminal running:
+
+1
+kubectl port-forward svc/vllm-serve-svc 8000:8000
+
+In a second terminal, run the load script:
+
+1
+bash 800-ray/generate-load.sh
+
+The script runs for 180 seconds at eight concurrent requests. Give it another 30 seconds after it finishes for the final scrape.
+
+What this script does, and how to change its behavior
+
+
+
+
+
+
+Watch the Queueing and concurrency row while the script is still running. Those panels show instantaneous pressure, so they fall back to zero once load stops. If you wait for the script to finish before looking, you will miss what it was demonstrating.
+
+Reading the Ray Serve Inference Overview
+This is the dashboard you already have open. Start here rather than with the Ray dashboards: it spans the entire request path, from the router that accepts a request through to the GPU that answers it, so you can locate a problem before drilling into details.
+
+The panels use four words that are easy to confuse:
+
+A worker is a Kubernetes pod running Ray, in this case the one holding the GPU.
+A Ray Serve replica is one copy of your model application, running as a process inside a worker pod.
+The router is the part of Ray Serve that accepts incoming HTTP requests and decides which Ray Serve replica handles each one.
+The engine is vLLM, running inside the replica, doing the actual generation.
+Read it top to bottom, one row at a time.
+
+User Experience
+Ray Serve Inference Overview, user experience row
+
+Under the scripted load, expect roughly:
+
+Panel	What it shows	Expected reading
+Request rate	Completed requests per second	0.4 to 0.5 requests/sec
+Error rate	Failed requests	Flat zero
+Time to first token	Wait before the first token appears, including any queue time	p95 around 9 seconds
+Inter-token latency	Gap between tokens once generation starts	p95 around 24 milliseconds
+End-to-end request latency	Total time per request	p50 in seconds, p99 in tens of seconds
+Time to first token includes any time a request spent queued before the engine looked at it, so it grows with concurrency. Inter-token latency does not, because it measures only while the engine is generating. Read together they describe the experience here: about 9 seconds of waiting, then smooth streaming about 24 milliseconds apart, so almost the entire delay is queueing before generation begins. This is also why end-to-end latency is a poor thing to optimize on its own, since it cannot separate a fast first token from a long silent wait.
+
+Queueing and Concurrency
+Ray Serve Inference Overview, queueing and concurrency row
+
+This row explains the waiting you just measured.
+
+Panel	What it shows	Expected reading
+Router queue depth	Requests waiting at the router for a free replica slot	Peaks around 3
+Requests in flight, Serve to replica	Requests Ray Serve has handed to the replica	Saturates at 5 (max_ongoing_requests)
+Requests in flight, Engine batch	Requests the engine generates at once	Saturates at 4 (max_num_seqs)
+Healthy replicas	Running model replicas	Flat at 1
+Unsatisfiable GPU demand	Capacity the autoscaler asked for but did not get	Sits at 1
+KV cache utilization	Share of the reserved KV cache in use	About 1 percent
+A request flows router to replica to engine, and each stage has a ceiling. The gap between Serve to replica (5) and Engine batch (4), plus the router queue behind it, is the 9 second time to first token from the user experience row.
+
+Ray Serve targets about 2 in-flight requests per replica (target_ongoing_requests) but sees 5, so it asks the cluster for a second replica. This workshop environment is limited to a single GPU, so no second worker can join, which is why Unsatisfiable GPU demand sits at 1 and Healthy replicas never leaves 1. You are seeing only the first half of autoscaling, the request for capacity. With a spare GPU a second worker would join and the queue would drain. The pattern is common in GPU-constrained deployments, where the fix is more capacity rather than application tuning.
+
+KV cache utilization sits near 1 percent because gpu_memory_utilization: 0.9 reserves 90 percent of GPU memory for the cache while max_num_seqs: 4 caps it at four requests' worth of context, so a large cache holds very little data.
+
+Do not copy this pairing into your own deployment. Reserving nearly all GPU memory for a cache while capping concurrency at four sequences throttles throughput and saves no memory. It is left as-is here so you can see what the mismatch looks like on a dashboard.
+
+The GPU
+Ray Serve Inference Overview, GPU row
+
+Panel	What it shows	Expected reading
+Logical GPU allocated	GPUs Ray has reserved for the replica	1 of 1, fixed
+Physical GPU utilization	Actual GPU hardware activity	Spikes between 0 and 100 percent
+GPU memory used	GPU memory held by the process	Flat around 90 percent
+Logical allocation is Ray's reservation and says nothing about whether the GPU is busy. Physical utilization is the real hardware, sampled about every 30 seconds, so it looks spiky because generation happens in bursts. GPU memory stays near 90 percent because of the gpu_memory_utilization: 0.9 reservation from the queueing and concurrency row.
+
+For deeper GPU telemetry such as power draw, temperature, SM clocks, and tensor core activity, use the NVIDIA DCGM Exporter Dashboard set up in the earlier observability module. Those metrics come from DCGM rather than Ray, which is why they are not on this dashboard.
+
+After the Load Stops
+Within a couple of minutes of generate-load.sh finishing, the queueing and GPU panels fall back to zero or idle. If you come back to the dashboard later and everything looks flat, re-run the script. Keep the port-forward running while you are still experimenting, since re-running the script needs it.
+
+Before moving on, stop the port-forward. Switch to the terminal running kubectl port-forward and press Ctrl+C. Nothing else on this page needs it, and a forgotten forward holding port 8000 will collide with a later module that forwards the same port.
+
+Drilling Down
+The overview tells you which layer to investigate. These three dashboards, generated by Ray itself, are where you go next. All are pre-provisioned alongside the overview.
+
+The Default Dashboard covers Ray cluster and node health: node counts, logical CPU and GPU allocation, memory, object store, and per-component resource usage. Open it when the overview suggests the problem is the cluster rather than the application.
+
+Ray Default Dashboard
+
+Six panels on this dashboard stay empty on this cluster. The four Node TPU ... panels are for Google TPUs, which this workshop does not use, and Node GPU Usage by Component and Node GPU Memory Usage by Component rely on metrics this Ray build does not emit. The dashboard is generated by Ray itself and shipped unmodified, so its panel set covers hardware combinations beyond this workshop.
+
+The Serve Dashboard covers Ray Serve as a whole: request throughput, latency, and error rates across every deployment and route, plus the HTTP proxies. Open it when the overview points at the serving layer.
+
+Ray Serve Dashboard
+
+The Serve Deployment Dashboard breaks the same picture down per replica, which is where you look when one replica behaves differently from the others.
+
+Ray Serve Deployment Dashboard
+
+For vLLM engine internals beyond what the overview carries, such as preemptions, prompt token distributions, and per-iteration token counts, open vLLM Engine Metrics (Ray Serve).
+
+Conclusion
+A single PodMonitor set collects both Ray and vLLM metrics, since Ray Serve LLM publishes the engine metrics on Ray's own ports. You drove load in two shapes because a single chat user never queues anything, and that was enough to trace a nine-second wait down to two configuration values. The same method carries over to any deployment: start on the overview that covers the whole request path, find the layer that saturates, then open its dashboard.
+
+To go further, you can embed these Grafana panels directly in the Ray Dashboard by adding specific environment variables to the Ray Dashboard deployment .
+
