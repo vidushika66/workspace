@@ -1,0 +1,173 @@
+Cleanup
+If you are running this workshop in your personal AWS account (rather than in an AWS-provided event environment), you will need to clean up the deployed resources to avoid ongoing charges.
+
+Step 1: Clean Up Kubernetes Resources
+Before destroying the Terraform infrastructure, remove the Kubernetes resources deployed during the workshop. The commands below are idempotent. If a module's inline cleanup already removed a resource, the corresponding delete is a no-op.
+
+Remove Application Deployments
+1
+2
+3
+4
+5
+6
+7
+8
+9
+10
+11
+12
+13
+14
+15
+16
+17
+18
+19
+20
+21
+22
+23
+24
+25
+26
+27
+28
+29
+30
+31
+32
+33
+34
+35
+36
+37
+38
+39
+40
+41
+42
+43
+44
+45
+46
+47
+48
+49
+50
+51
+52
+53
+54
+55
+# 100-serve-model
+kubectl delete deployment mistral 2>/dev/null || true
+kubectl delete deployment strands-weather-agent 2>/dev/null || true
+kubectl delete service strands-weather-agent 2>/dev/null || true
+
+# 200-optimize-inference (KV cache labs)
+kubectl delete pod lmcache-cpu-ram 2>/dev/null || true
+kubectl delete configmap cpu-ram-cm 2>/dev/null || true
+kubectl delete pod lmcache-valkey 2>/dev/null || true
+kubectl delete configmap valkey-cm 2>/dev/null || true
+
+# 200-optimize-inference (benchmark helm releases + engine metrics dashboard)
+helm uninstall baseline -n default 2>/dev/null || true
+helm uninstall saturation -n default 2>/dev/null || true
+kubectl delete grafanadashboard vllm-benchmarking-dashboard -n monitoring 2>/dev/null || true
+kubectl delete configmap vllm-benchmarking-dashboard-config -n monitoring 2>/dev/null || true
+
+# 300-inference-frameworks (Ray Serve + Open WebUI)
+kubectl delete -f 800-ray/ray-vllm-service.yaml 2>/dev/null || true
+kubectl delete rayservice vllm -n default 2>/dev/null || true
+kubectl delete -f 800-ray/openwebui.yml 2>/dev/null || true
+kubectl delete deployment open-webui 2>/dev/null || true
+kubectl delete service open-webui 2>/dev/null || true
+kubectl delete ingress open-webui-ingress 2>/dev/null || true
+kubectl delete podmonitor ray-head-monitor -n monitoring 2>/dev/null || true
+kubectl delete podmonitor ray-workers-monitor -n monitoring 2>/dev/null || true
+
+# 400-customize-model/100-fine-tuning
+kubectl delete deployment anyvc 2>/dev/null || true
+kubectl delete configmap anyvc-training-scripts 2>/dev/null || true
+kubectl delete job anyvc-lora-finetune 2>/dev/null || true
+
+# 400-customize-model/200-adding-rag
+kubectl delete deployment rag-service 2>/dev/null || true
+kubectl delete service rag-service 2>/dev/null || true
+kubectl delete configmap rag-serve-script 2>/dev/null || true
+kubectl delete configmap rag-processor-script 2>/dev/null || true
+kubectl delete deployment rag-gradio-interface 2>/dev/null || true
+kubectl delete service rag-gradio-interface 2>/dev/null || true
+kubectl delete ingress rag-gradio-alb 2>/dev/null || true
+kubectl delete configmap rag-gradio-app 2>/dev/null || true
+kubectl delete job rag-document-processor 2>/dev/null || true
+
+# Shared Service, PVC, PV (used by 100-serve-model and fine-tuning)
+kubectl delete service vllm-serve-svc 2>/dev/null || true
+kubectl delete pvc s3-bucket-pvc 2>/dev/null || true
+kubectl delete pv s3-bucket-pv 2>/dev/null || true
+
+# GPU capacity test (75-setting-up-cluster)
+kubectl delete pod nvidia-smi 2>/dev/null || true
+
+# Observability
+kubectl delete servicemonitor mistral-monitor -n monitoring 2>/dev/null || true
+kubectl delete -f 100-vllm/grafana-ingress.yaml 2>/dev/null || true
+helm uninstall dcgm-exporter -n monitoring 2>/dev/null || true
+
+Uninstall KubeRay Operator
+If you installed the KubeRay Operator during the workshop, remove it:
+
+1
+2
+3
+4
+5
+# Uninstall KubeRay Operator
+helm uninstall kuberay-operator 2>/dev/null || true
+
+# Wait for operator pods to terminate
+kubectl wait --for=delete pods -l app.kubernetes.io/name=kuberay-operator --timeout=300s 2>/dev/null || true
+
+Self-Paced Only
+Step 2 applies only if you created an On-Demand Capacity Reservation (ODCR) during the self-paced setup. Skipping it will result in ongoing reservation charges after the cluster is destroyed.
+
+Step 2: Cancel On-Demand Capacity Reservation
+If you created an On-Demand Capacity Reservation (ODCR) for GPU instances, cancel it using the AWS CLI:
+
+# Extract region from kubectl context
+AWS_REGION=$(kubectl config get-contexts | grep '*' | awk '{print $2}' | cut -d':' -f4)
+echo "Using AWS Region: $AWS_REGION"
+
+# Get the active ODCR ID
+ODCR_ID=$(aws ec2 describe-capacity-reservations --region $AWS_REGION --filters "Name=state,Values=active" --query "CapacityReservations[0].CapacityReservationId" --output text)
+echo "Found ODCR ID: $ODCR_ID"
+
+# Cancel the reservation
+aws ec2 cancel-capacity-reservation \
+  --region $AWS_REGION \
+  --capacity-reservation-id $ODCR_ID
+
+Step 3: Destroy Terraform Infrastructure
+Once all Kubernetes resources have been cleaned up and the ODCR is cancelled, destroy the infrastructure:
+
+cd sample-genai-on-eks/terraform
+terraform destroy --auto-approve
+
+If you deployed to a different region:
+
+terraform destroy --auto-approve -var="region=us-west-2"
+
+This destroys the EKS cluster, node pools, enabled Valkey resources, observability stack, RAG resources, Strands ECR repository, and all associated infrastructure. Terraform force-deletes the workshop S3 buckets, S3 vector bucket and index, and Strands container images.
+
+Important: Complete Step 1 and cancel any self-paced ODCR in Step 2 before running terraform destroy. Destroying infrastructure while Kubernetes resources are still running may stall or leave resources behind, leading to ongoing charges.
+
+Verification
+After the cleanup is complete, verify that all resources have been removed:
+
+Verify that no unexpected charges appear in your AWS billing dashboard
+Confirm that the EKS cluster and associated resources are no longer visible in the AWS Console
+What's Next?
+Now that you've cleaned up, head over to the Summary page for the workshop slide deck, a guide to deploy this architecture in your own account, and how to get support from AWS EKS Specialists.
+
