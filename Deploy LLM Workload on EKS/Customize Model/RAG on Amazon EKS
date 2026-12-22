@@ -1,0 +1,474 @@
+RAG on Amazon EKS
+In this module, you'll build a complete RAG pipeline on Amazon EKS that grounds LLM responses in your own document collection. You'll use Amazon S3 Vectors as the vector database, all-MiniLM-L6-v2 as the embedding model running on CPU, and Ministral-3-8B-Instruct-2512 served by vLLM as the large language model.
+
+Prerequisites
+This module requires a ready vllm-serve-svc API. You can use the base deployment from Serve a Model or the LoRA-enabled deployment from Fine-Tuning on EKS. Both expose the base model as ministral; fine-tuning is optional.
+Why RAG?
+Large language models are trained on public data, so they know nothing about your documents, your products, or your internal knowledge. Ask a question that depends on that information and the model either guesses, which is hallucination, or falls back on a generic answer that isn't useful.
+
+RAG closes that gap at query time. Rather than retraining the model, you store your documents as vector embeddings, retrieve the most relevant chunks when a question arrives, and pass those chunks to the model as context. The model isn't memorizing your data, it's reading the relevant pages before it answers.
+
+RAG is a good fit when your data changes faster than you can fine-tune, when answers have to be grounded in specific documents such as compliance or product specifications, or when you need to cite which document an answer came from. It's a poor fit for purely generative tasks, for knowledge the model already holds, and for latency budgets too tight to absorb a retrieval round trip.
+
+What you'll learn
+How to store and search vector embeddings using Amazon S3 Vectors
+How to run a CPU-only embedding model alongside a GPU-served LLM on the same cluster
+How to ingest JSONL records with a Kubernetes Job
+How to orchestrate embed, retrieve and generate behind a single RAG Service
+Get started
+The sections ahead walk you through the pipeline end to end: verify the pre-provisioned S3 Vectors infrastructure, process documents into embeddings, then query the RAG pipeline and compare answers with and without retrieval. Begin by exploring the infrastructure.
+
+************************************************************************************************************************************
+Query the RAG Pipeline
+Now that documents are stored as vectors, we'll deploy a RAG Service that ties everything together: it takes a user's question, embeds it, searches S3 Vectors for relevant context, and sends the question plus context to Ministral-3-8B-Instruct-2512 for a grounded answer.
+
+RAG Retrieval Workflow
+
+Verify the LLM is Running
+Verify that the shared vLLM service has a ready endpoint:
+
+1
+kubectl get endpointslices.discovery.k8s.io -l kubernetes.io/service-name=vllm-serve-svc
+
+If the endpoint is unavailable, complete either Deploy a Model or Fine-Tuning on EKS before continuing. Both deployments expose the base model as ministral, so fine-tuning is optional.
+
+Deploy the RAG Service
+First, apply the ConfigMap that holds the RAG service code:
+
+1
+kubectl apply -f 700-rag/rag-serve.yml
+
+This ConfigMap contains rag_serve.py, a small FastAPI application that embeds each incoming question with all-MiniLM-L6-v2, searches S3 Vectors for the most relevant chunks, and forwards the question plus that context to the vLLM endpoint for an answer. Shipping the code as a ConfigMap keeps it separate from the container image, so the Deployment in the next step mounts the script at runtime rather than baking it in, the same pattern used for the document processing job.
+
+Now deploy the RAG service itself. The manifest rag-service.yml defines a Deployment that mounts the script from the ConfigMap and runs it, and a Service that exposes it inside the cluster so the Gradio UI can reach it. The Deployment runs on the general-purpose (CPU-only) NodePool and uses the s3-access-sa service account, which is bound to an IAM role so the pod can read from S3 Vectors.
+
+1
+2
+3
+4
+5
+6
+7
+8
+export MODEL_ID="ministral"
+export MODEL_ENDPOINT=http://vllm-serve-svc:8000/v1/chat/completions
+
+envsubst < 700-rag/rag-service.yml > 700-rag/rag-service-processed.yml
+
+grep -A 5 -B 5 "S3_VECTOR_BUCKET_NAME" 700-rag/rag-service-processed.yml
+
+kubectl apply -f 700-rag/rag-service-processed.yml
+
+Wait for the deployment to be ready:
+
+1
+2
+3
+4
+kubectl rollout status deployment/rag-service --timeout=300s
+
+kubectl get deployment rag-service
+kubectl get pods -l app=rag-service
+
+This takes 2-3 minutes while the image is pulled and the service starts. Once ready, you'll see:
+
+NAME          READY   UP-TO-DATE   AVAILABLE   AGE
+rag-service   1/1     1            1           3m
+Test: See the Difference RAG Makes
+Port-forward the service:
+
+1
+kubectl port-forward svc/rag-service 8080:80
+
+In a new terminal, first send the query without RAG to see the model's baseline answer:
+
+1
+2
+3
+4
+5
+6
+curl -X POST http://localhost:8080/query \
+  -H "Content-Type: application/json" \
+  -d '{
+    "query": "Compare the battery life and performance of high-end laptops",
+    "use_rag": false
+  }' | jq
+
+Now send the same query with RAG enabled:
+
+1
+2
+3
+4
+5
+6
+curl -X POST http://localhost:8080/query \
+  -H "Content-Type: application/json" \
+  -d '{
+    "query": "Compare the battery life and performance of high-end laptops",
+    "use_rag": true
+  }' | jq
+
+Without RAG, the model gives a generic answer about laptop trade-offs. With RAG, you'll get specific information about products from your dataset (PowerBook Pro specs, cooling system details, actual battery numbers).
+
+Deploy the Gradio Interface
+For a more user-friendly experience, let's deploy a Gradio web app that lets you compare RAG vs non-RAG responses side by side:
+
+First, create a ConfigMap with the Gradio application script:
+
+1
+kubectl apply -f 700-rag/rag-gradio-app.yml
+
+Deploy the Gradio interface with a load balancer:
+
+1
+kubectl apply -f 700-rag/rag-gradio-deploy.yml
+
+Wait for the load balancer:
+
+1
+2
+3
+4
+5
+6
+kubectl wait pods --for=jsonpath='{.status.phase}'=Running -l app=rag-gradio-interface --timeout=300s
+
+export GRADIO_URL=$(kubectl get ingress rag-gradio-alb -o jsonpath='{.status.loadBalancer.ingress[0].hostname}')
+aws elbv2 wait load-balancer-available --load-balancer-arns $(aws elbv2 describe-load-balancers --query 'LoadBalancers[?DNSName==`'"$GRADIO_URL"'`].LoadBalancerArn' --output text)
+
+echo "Gradio is ready at: http://${GRADIO_URL}/?__theme=dark"
+
+Try It Out
+RAG App
+
+Open the Gradio URL in your browser and try different queries:
+
+"What gaming handhelds are available and what are their specs?" - RAG will pull specific product details
+"Compare the audio quality of wireless headphones" - RAG gives you data from actual reviews
+"What's the best laptop for video editing?" - without RAG, the model guesses; with RAG, it references your catalog
+The side-by-side comparison makes it clear: RAG grounds the model's responses in your actual data instead of relying on stale training knowledge.
+
+What You Built
+You now have a fully working RAG pipeline on Amazon EKS:
+
+Documents stored as 384-dimensional vectors in S3 Vectors
+An embedding model (all-MiniLM-L6-v2) running on CPU for real-time query embedding
+A retrieval service that searches vectors by semantic similarity
+Ministral-3-8B-Instruct-2512 generating grounded answers from retrieved context
+A Gradio interface for interactive testing
+All running on Kubernetes, with the heavy compute (LLM) on GPU and everything else on cost-efficient CPU nodes.
+
+
+Explore Infrastructure
+In this section, we'll verify the pre-provisioned infrastructure for the ingestion pipeline: the S3 Vectors database, IAM permissions, and the embedding model configuration.
+
+Verify Node Pools
+The document processing job runs on the general-purpose (CPU-only) NodePool, which EKS Auto Mode provides by default. Confirm it's available before proceeding:
+
+1
+kubectl get nodepools
+
+You should see the general-purpose NodePool listed, alongside system (both built into EKS Auto Mode) and the gpu NodePool created for this workshop.
+
+Set Up Environment Variables
+First, configure the environment variables we'll use throughout this module:
+
+1
+2
+3
+4
+5
+6
+7
+8
+9
+10
+11
+12
+13
+14
+15
+echo "Using AWS Region: $AWS_REGION"
+export ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
+
+# Print CLI output inline instead of opening it in a pager
+export AWS_PAGER=""
+
+export S3_BUCKET_NAME="rag-workshop-data-${ACCOUNT_ID}-${AWS_REGION}"
+export S3_VECTOR_BUCKET_NAME="rag-vectors-${ACCOUNT_ID}-${AWS_REGION}"
+export S3_VECTOR_INDEX_NAME="knowledge-base"
+
+echo "AWS Region: $AWS_REGION"
+echo "AWS Account ID: $ACCOUNT_ID"
+echo "S3 Data Bucket: $S3_BUCKET_NAME"
+echo "S3 Vector Bucket: $S3_VECTOR_BUCKET_NAME"
+echo "S3 Vector Index: $S3_VECTOR_INDEX_NAME"
+
+Region Not Found?
+If the region is not displayed, set it manually: export AWS_REGION="us-west-2" (replace with your actual region)
+Verify the Pre-Provisioned Vector Store
+The workshop infrastructure has already created the S3 vector bucket and index. Verify you can inspect the vector store:
+
+1
+2
+3
+4
+5
+aws s3vectors list-vector-buckets
+aws s3vectors list-indexes \
+    --vector-bucket-name $S3_VECTOR_BUCKET_NAME
+
+kubectl get serviceaccount s3-access-sa -n default
+
+You should see the knowledge-base index and the s3-access-sa service account, which the document processor and RAG app use to access the vector store.
+
+About the Embedding Model
+We're using all-MiniLM-L6-v2 - a small, efficient sentence transformer that produces 384-dimensional vectors. Here's why this model works well for our setup:
+
+Runs on CPU - no GPU required. It fits in EKS Auto Mode's general-purpose node pool.
+Fast inference - small enough for real-time embedding at query time
+Good quality - despite its size, it produces high-quality semantic embeddings for retrieval tasks
+The document processing job will download this model automatically via the sentence-transformers library when it runs. No separate model deployment step needed.
+
+Next, we'll upload sample documents and generate their embeddings.
+
+
+****************************************************************************************************************************************************
+
+
+Create Document Processing Pipeline
+Now that our infrastructure is ready, we'll upload sample documents to S3, run a Kubernetes Job that reads those documents, generates embeddings using all-MiniLM-L6-v2, and stores them in S3 Vectors.
+
+RAG Ingestion Workflow
+
+Upload Sample Data to S3
+The workshop infrastructure has already created the RAG data bucket. Upload the electronics dataset to its samples prefix:
+
+1
+2
+3
+aws s3 cp 700-rag/electronics.jsonl s3://${S3_BUCKET_NAME}/samples/electronics.jsonl
+
+aws s3 ls s3://${S3_BUCKET_NAME}/samples/
+
+Deploy the Document Processing Script
+Create a ConfigMap containing the document processing script:
+
+1
+kubectl apply -f 700-rag/rag-processor.yml
+
+Install the Embedding Model and Run the Document Processing Job
+A Kubernetes Job that runs this script is bundled in your IDE at 700-rag/rag-document-job.yml. The Job installs the all-MiniLM-L6-v2  embedding model via the sentence-transformers library, then uses it to generate 384-dimensional vector embeddings for records read from .jsonl files under the samples/ prefix. The model is lightweight (~80MB) and runs on CPU only, so no GPU is required.
+
+Substitute the environment variables and deploy it:
+
+1
+2
+3
+4
+5
+envsubst < 700-rag/rag-document-job.yml > 700-rag/rag-document-job-processed.yml
+
+grep -A 5 S3_VECTOR_BUCKET_NAME 700-rag/rag-document-job-processed.yml
+
+kubectl apply -f 700-rag/rag-document-job-processed.yml
+
+The full script is in 700-rag/rag-processor.yml. The core of it is the loop that turns each record into a vector: it builds a combined text string, encodes it with all-MiniLM-L6-v2, and appends the resulting embedding, along with the original fields as metadata, to a batch.
+
+# Create a rich text representation for embedding
+combined_text = f"Product: {product}\nCategory: {category}\nDescription: {text}"
+
+# Generate embedding
+embedding = model.encode(combined_text)
+
+# Create vector for S3 Vectors
+vector = {
+    "key": str(uuid.uuid4()),
+    "data": {"float32": embedding.tolist()},
+    "metadata": {
+        "text": text,
+        "product": product,
+        "category": category,
+        "source": os.path.basename(local_path),
+    }
+}
+vectors_batch.append(vector)
+Once a batch reaches 100 vectors it is written to your S3 Vectors index with a single put_vectors call, keeping the metadata alongside each embedding so it can be returned at query time.
+
+s3vectors_client.put_vectors(
+    vectorBucketName=S3_VECTOR_BUCKET_NAME,
+    indexName=S3_VECTOR_INDEX_NAME,
+    vectors=vectors_batch,
+)
+Monitor the Job
+Watch the job progress:
+
+1
+2
+3
+4
+5
+kubectl get jobs rag-document-processor
+
+export POD_NAME=$(kubectl get pods --selector=job-name=rag-document-processor -o jsonpath='{.items[0].metadata.name}')
+
+kubectl logs -f $POD_NAME
+
+The job will:
+
+Install dependencies (boto3, PyTorch CPU, sentence-transformers)
+Download the all-MiniLM-L6-v2 model
+Read documents from S3
+Generate a 384-dimensional embedding for each record
+Store the embeddings in S3 Vectors
+This takes 3-5 minutes depending on the dataset size.
+
+Verify Embeddings in S3 Vectors
+Once the job completes, query S3 Vectors to confirm the data landed:
+
+1
+2
+3
+4
+5
+6
+7
+8
+9
+10
+11
+12
+13
+14
+python3 -c "
+import json
+test_vector = [0.1] * 384
+query_vector = {'float32': test_vector}
+print(json.dumps(query_vector))
+" > 700-rag/test_query_384.json
+
+aws s3vectors query-vectors \
+    --vector-bucket-name $S3_VECTOR_BUCKET_NAME \
+    --index-name $S3_VECTOR_INDEX_NAME \
+    --query-vector file://700-rag/test_query_384.json \
+    --top-k 3 \
+    --return-metadata \
+    --return-distance
+
+You should see results like:
+
+{
+  "vectors": [
+    {
+      "key": "d40fd61c-a662-4d53-b8ee-55b4b114f31f",
+      "distance": 0.978,
+      "metadata": {
+        "text": "The HomeAudio 7.1 system delivers a truly cinematic experience...",
+        "combined_text": "Product: HomeAudio 7.1\nCategory: Speakers\nDescription: The HomeAudio 7.1 system delivers a truly cinematic experience...",
+        "product": "HomeAudio 7.1",
+        "category": "Speakers",
+        "source": "electronics.jsonl",
+        "rating": "4.8",
+        "price_range": "$800-$1000"
+      }
+    }
+  ]
+}
+If you see vectors with metadata, the ingestion pipeline worked. Your documents are now searchable by semantic similarity.
+
+Try Your Own Document
+Now that you've seen it work with the sample dataset, try uploading your own document. Create a simple JSONL file with your own content, one record per line:
+
+The job embeds each record whole, without splitting it. Keeping records short (a few sentences, like the examples below) helps retrieval return several at once and leaves room in the model's context window for the answer.
+1
+2
+3
+4
+cat << 'EOF' > 700-rag/my-document.jsonl
+{"text": "The Acme Cloud Router X1 supports up to 10Gbps throughput with built-in WireGuard VPN. It includes 4 SFP+ ports and runs on a custom ARM-based chip with 8GB RAM. Power consumption is 25W typical.", "product": "Acme Cloud Router X1", "category": "Networking"}
+{"text": "Acme Cloud Router X1 firmware updates are delivered monthly via OTA. The device supports zero-touch provisioning and can be managed through the Acme Dashboard or CLI. SSH access is enabled by default on port 2222.", "product": "Acme Cloud Router X1", "category": "Networking"}
+EOF
+
+The Job embeds every .jsonl file under samples/ each time it runs, and gives every vector a new key, so move the dataset you already processed out of that prefix before uploading. Otherwise this run writes a second copy of all 25 electronics vectors, and the duplicates compete for the same top-k slots at query time:
+
+1
+2
+3
+4
+5
+6
+aws s3 mv s3://${S3_BUCKET_NAME}/samples/electronics.jsonl \
+    s3://${S3_BUCKET_NAME}/processed/electronics.jsonl
+
+aws s3 cp 700-rag/my-document.jsonl s3://${S3_BUCKET_NAME}/samples/my-document.jsonl
+
+aws s3 ls s3://${S3_BUCKET_NAME}/samples/
+
+The electronics vectors written by the first run stay in the index, so questions about those products still work.
+
+Delete the old job and re-run it to process the new file:
+
+1
+2
+3
+4
+5
+6
+7
+kubectl delete job rag-document-processor
+
+kubectl apply -f 700-rag/rag-document-job-processed.yml
+
+export POD_NAME=$(kubectl get pods --selector=job-name=rag-document-processor --sort-by=.metadata.creationTimestamp -o jsonpath='{.items[-1].metadata.name}')
+
+kubectl logs -f $POD_NAME
+
+Once the job completes, your custom document is now embedded and searchable. In the next section when we deploy the RAG service, try asking: "What is the throughput of the Acme Cloud Router X1?" - the model will answer from your document.
+
+Next, we'll build the service that queries these vectors at runtime.
+
+************************************************************************************************************************************************************************************8
+
+Cleanup
+Clean Up Resources
+When you're done with this module, remove the Kubernetes workloads to free their compute resources for subsequent modules.
+
+1
+2
+3
+4
+5
+6
+7
+8
+9
+10
+11
+12
+13
+14
+15
+16
+17
+# RAG API
+kubectl delete -f 700-rag/rag-service-processed.yml 2>/dev/null || true
+kubectl delete configmap rag-serve-script 2>/dev/null || true
+
+# Document processor
+kubectl delete job rag-document-processor 2>/dev/null || true
+kubectl delete configmap rag-processor-script 2>/dev/null || true
+
+# Gradio interface
+kubectl delete deployment rag-gradio-interface 2>/dev/null || true
+kubectl delete service rag-gradio-interface 2>/dev/null || true
+kubectl delete ingress rag-gradio-alb 2>/dev/null || true
+kubectl delete configmap rag-gradio-app 2>/dev/null || true
+
+# Model serving (base from Serve a Model, or LoRA from Fine-Tuning on EKS)
+kubectl delete deployment anyvc 2>/dev/null || true
+kubectl delete service vllm-serve-svc 2>/dev/null || true
+
+If all commands complete, you're ready to proceed to the next module or end the workshop.
+
