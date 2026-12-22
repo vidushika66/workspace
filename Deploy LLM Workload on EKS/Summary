@@ -1,0 +1,25 @@
+Summary
+In this workshop we showed you the advent of generative AI models, their advantages, key use cases, and the resource-intensive nature required to create high-quality outputs. We also spoke about the key advantages that Amazon EKS provides for these use cases through its built-in scalability, resiliency, and repeatable deployments across environments, while giving customers more control and flexibility and driving cost effectiveness. We then guided you through the steps to deploy a GenAI model on EKS.
+
+In addition, AWS provides managed ML solutions such as Amazon Bedrock and Amazon SageMaker that can be used to easily deploy and serve existing off-the-shelf FM models or create and run your own models.
+
+Generative AI is in a very early stage and evolving at rapid pace with continuous innovations almost every day. AWS is excited to be your partner to support whatever your generative AI needs may be with the broadest and most complete set of ML capabilities in the market. We look forward to working with you on your GenAI and ML journey and the road that lies ahead!
+
+Next Steps
+You now have the knowledge to build and scale inference workloads on Amazon EKS. Below you'll find everything you need to deploy this solution in your own environment and access ongoing support resources.
+
+Workshop Materials
+Download the workshop slide deck  to revisit the architecture diagrams, reference material, and key concepts we covered. These materials remain available for you to share with your team.
+
+Deploy in Your Account
+The workshop repository contains Terraform blueprints that replicate the infrastructure we built together. The deployment guide  walks through prerequisites and troubleshooting steps. You can spin up this exact architecture in your AWS account and begin experimenting immediately.
+
+Best Practices and Advanced Patterns
+Review the GenAI on EKS best practices guide  for production-ready configurations, security recommendations, and performance optimization strategies. For more advanced blueprints and patterns beyond what we covered today, explore the AI on EKS repository .
+
+Need Architectural Guidance?
+If you encounter specific technical challenges or want architectural guidance as you build your production workloads, schedule time with an EKS Specialist . These sessions focus on technical architecture, implementation challenges, and production readiness assessments.
+
+AWS Credits and Commercial Discussions
+For AWS credits, capacity reservations, or commercial discussions, contact your account team directly. They can help you navigate funding options and infrastructure planning for your production deployments.
+
