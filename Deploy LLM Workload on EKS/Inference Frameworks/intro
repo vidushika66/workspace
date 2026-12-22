@@ -1,0 +1,22 @@
+Inference Frameworks
+This section covers alternative inference serving frameworks that provide advanced scaling, routing, and orchestration capabilities for LLM workloads on Amazon EKS.
+
+Prerequisites
+This module requires the Getting Started section (EKS cluster with GPU capacity available).
+Clean Up Previous Deployments
+The frameworks in this module deploy their own model serving instances and need the GPU available. If you have the standalone vLLM deployment from earlier modules still running, remove it to free the GPU and avoid service name conflicts:
+
+1
+2
+3
+4
+5
+6
+kubectl delete deployment mistral 2>/dev/null || true
+kubectl delete deployment anyvc 2>/dev/null || true
+kubectl delete service vllm-serve-svc 2>/dev/null || true
+kubectl delete ingress open-webui-ingress 2>/dev/null || true
+kubectl delete deployment open-webui 2>/dev/null || true
+kubectl delete service open-webui 2>/dev/null || true
+
+If you completed the Optimize Inference module and already ran its cleanup steps, these resources are already removed and the commands above will simply be no-ops.
