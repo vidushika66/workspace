@@ -1,0 +1,41 @@
+Key Benefits of vLLM
+Superior Performance
+
+Up to 24x higher throughput compared to standard PyTorch implementations
+Continuous batching for optimal GPU utilization
+Optimized CUDA kernels for faster inference speeds
+Efficient Memory Management with PagedAttention
+
+Reduces GPU memory usage by up to 60%
+Dynamic memory allocation for KV cache
+Enables larger batch sizes and longer sequences
+Production-Ready Architecture
+
+OpenAI-compatible API server for easy integration
+Distributed inference with tensor parallelism
+Built-in streaming responses and request scheduling
+
+Module Overview
+This module guides you through exploring and implementing GPU and LLM inference monitoring, divided into three sequential sections:
+
+Deploy the Observability Stack
+
+Understand the deployed monitoring components
+Review Prometheus and Grafana architecture
+Configure Grafana Operator
+Deploy NVIDIA DCGM exporter
+NVIDIA DCGM Dashboard
+
+Verify exporter functionality
+Prepare for dashboard visualization
+vLLM Metrics Dashboard
+
+Implement vLLM-specific metrics collection
+Create custom performance dashboards
+Track token generation and latency metrics
+Monitor inference queue and processing times
+
+Installing NVIDIA DCGM Exporter
+The NVIDIA Data Center GPU Manager (DCGM) Exporter  is a tool that exposes GPU metrics for NVIDIA GPUs. It collects essential metrics such as GPU utilization, memory usage, temperature, power consumption, and other performance indicators. These metrics are exported in a Prometheus format, making it ideal for monitoring GPU workloads in Kubernetes environments.
+
+The DCGM Exporter configuration is pre-staged in your IDE at 100-vllm/dcgm-values.yaml. Review it:
