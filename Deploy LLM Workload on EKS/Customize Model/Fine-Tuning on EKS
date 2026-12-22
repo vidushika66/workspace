@@ -1,0 +1,352 @@
+Fine-Tuning on EKS
+Fine-tuning takes a pre-trained foundation model and trains it further on domain-specific data to adapt its behavior for a particular task. Instead of relying on prompt engineering alone, fine-tuning permanently adjusts the model's weights so it consistently produces the output format, style, and domain knowledge you need - without lengthy system prompts or few-shot examples at inference time.
+
+Fine-Tuning Strategies
+Fine-tuning teaches a model a specific task, format, or domain knowledge by training on example input→output pairs. The strategies below differ in how that training is done:
+
+Training approaches - how much of the model to update:
+
+Strategy	What it does	When to use
+Full Fine-Tuning	Updates all model weights	Large datasets, maximum quality, custom domain
+LoRA / QLoRA (Low-Rank Adaptation)	Freezes the model and trains tiny add-on layers instead	Most production use cases - fast, cheap, and nearly as good as full fine-tuning
+Training methods - how the model learns:
+
+Strategy	What it does	When to use
+SFT (Supervised Fine-Tuning)	Learns from correct input→output examples	A customer support bot that always responds in a specific template or format
+DPO (Direct Preference Optimization)	Learns from "good" vs. "bad" response pairs	Reducing hallucinations by teaching the model which answers are preferred over others
+GRPO (Group Relative Policy Optimization)	Generates multiple answers, learns from the best ones - no separate judge model needed	Improving reasoning and code quality with a simpler setup than RLHF
+RLHF (Reinforcement Learning from Human Feedback)	Trains a separate "judge" model, optimizes against it	When you have a large team of human raters scoring outputs and need fine-grained control over alignment
+In practice, these are combined. For example: LoRA + SFT (what we do in this workshop) trains add-on layers using input→output examples. A production pipeline might do LoRA + SFT first, then LoRA + DPO to refine quality.
+
+Why LoRA?
+For this workshop, we use LoRA (Low-Rank Adaptation) because it's the most practical approach for production fine-tuning on Kubernetes:
+
+Resource efficient: Trains on a single GPU in hours (vs. multi-node clusters and days for full fine-tuning)
+Small artifacts: Produces adapters typically under a few hundred MB (vs. duplicating the full model at 10-100GB+)
+Multi-tenant serving: Multiple adapters can be served from the same base model simultaneously
+Hot-swappable: vLLM, TGI, and other serving frameworks natively support loading/unloading adapters without restarts
+How LoRA Works
+Instead of updating all model parameters, LoRA freezes the original model and attaches small trainable layers alongside it. Think of it like adding sticky notes to a textbook - the original book stays unchanged, but the notes customize it for your needs.
+
+Component	Training state
+Original model weights (billions of parameters)	Frozen
+LoRA adapter (small add-on layers)	Trainable
+The result is a small file called an adapter (typically 50-200MB) that sits alongside the original model (10GB+). At inference time, the adapter's adjustments are merged with the original model's output - no extra latency, no model duplication.
+
+For this workshop, we use a rank 16 adapter - the standard choice that balances learning capacity and file size.
+
+What You'll Build
+In this module, you'll fine-tune the Ministral-3-8B model to become AnyVC - a domain-specific AI venture capital advisor that evaluates startup pitches with structured, investor-grade feedback.
+
+Clean Up Previous Deployments
+The fine-tuning module deploys its own vLLM instance and needs the GPU available. If you have a vLLM deployment from an earlier module still running, remove it first:
+
+1
+2
+3
+kubectl delete deployment mistral 2>/dev/null || true
+kubectl delete svc vllm-serve-svc 2>/dev/null || true
+kubectl delete rayservice vllm 2>/dev/null || true
+
+If you haven't run the previous modules or have already cleaned up, these commands are safe no-ops.
+*****************************************************************************************************************************************************************************************88
+
+Train the LoRA Adapter
+Now that the dataset is ready, we'll run the actual training. This runs as a standard Kubernetes Job - it requests a GPU node, trains the model, uploads the result to S3, and terminates. The output is a small adapter file (~70MB) that we'll load alongside the base model for inference.
+
+Training Parameters
+Epochs	Batch size	Gradient accumulation	Learning rate	LoRA rank	LoRA alpha	Max sequence length
+5	2	2	2e-4	16	32	512
+What do these parameters mean?
+Deploy the Training Job
+The fine-tuning setup consists of two files:
+
+File	What it does
+train_lora.py	The Python training script. Loads the dataset, attaches LoRA adapters to the base model, runs the training loop using Hugging Face TRL, and uploads the finished adapter to S3.
+lora-training-job.yaml	The Kubernetes Job manifest. Spins up a GPU container, installs libraries, mounts the script and dataset via ConfigMap, runs training, and shuts down when complete.
+The training script uses these libraries:
+
+Library	Role
+Hugging Face TRL	Orchestrates the SFT (Supervised Fine-Tuning) training loop
+PEFT	Implements LoRA adapter injection and management
+Transformers	Loads the base model and tokenizer
+PyTorch	Underlying deep learning framework for GPU computation
+Patch the training script, package it and the dataset into a ConfigMap, and apply the training Job:
+
+1
+2
+3
+4
+5
+6
+7
+8
+9
+10
+# Patch the training script: remove "messages" column after formatting so SFTTrainer doesn't re-tokenize
+sed -i 's/dataset = dataset.map(format_chat)/dataset = dataset.map(format_chat)\ndataset = dataset.remove_columns(["messages"])/' 600-finetuning/train_lora.py
+
+# Create a ConfigMap with the training script and dataset
+kubectl create configmap anyvc-training-scripts \
+  --from-file=train_lora.py=600-finetuning/train_lora.py \
+  --from-file=anyvc-startup-dataset.jsonl=600-finetuning/anyvc-startup-dataset.jsonl
+
+# Substitute environment variables and apply the job
+envsubst < 600-finetuning/lora-training-job.yaml | kubectl apply -f -
+
+Monitor Training Progress
+The pod will take 2-3 minutes to start as it pulls the training container image (~12 GB). Wait for the pod to be ready, then follow the training logs:
+
+1
+kubectl wait --for=condition=ready pod -l app=anyvc-lora-finetune --timeout=600s && timeout 600 kubectl logs -f job/anyvc-lora-finetune
+
+Training takes approximately 3 minutes once the model is loaded.
+
+While training runs: Job vs. ML training frameworks
+We're using a native Kubernetes Job here because this workload is small: single-GPU, single-node, and finishes in minutes. For that shape, Job is the lowest-overhead way to schedule a GPU pod and run to completion.
+
+For larger ML workloads you'd typically reach for a purpose-built framework:
+
+Framework	Reach for it when
+Kubernetes Job	Single-GPU training, small jobs, prototypes. You want minimal moving parts
+Ray Train (via KubeRay)	Multi-GPU or multi-node training, elastic scaling, or integrated hyperparameter tuning. Ray handles data sharding and distributed coordination
+Kubeflow Training Operator	Distributed training with familiar CRDs (PyTorchJob, TFJob, MPIJob) and integration with the wider Kubeflow platform (pipelines, notebooks, model registry)
+A plain Job keeps this workshop focused on LoRA rather than the training platform.
+
+You'll see the training progress with loss decreasing over time:
+
+============================================================
+  LoRA Fine-tuning: AnyVC Startup Advisor
+============================================================
+  Model path:        /models/Ministral-3-8B-Instruct-2512
+  Dataset:           /scripts/anyvc-startup-dataset.jsonl
+  Epochs:            5
+  Batch (effective): 4
+  LoRA rank/alpha:   16/32
+============================================================
+
+[1/8] Validating model files...
+[2/8] Loading dataset...
+  Loaded 200 training examples
+[3/8] Loading tokenizer...
+[4/8] Loading model (FP8 → BF16)...
+[5/8] Attaching LoRA adapters...
+  Trainable: 17.6M (0.20%)
+[6/8] Formatting dataset...
+[7/8] Training...
+{'loss': '2.123', 'grad_norm': '1.495', 'learning_rate': '0.0002', 'epoch': '0.02'}
+{'loss': '1.74', 'grad_norm': '1.261', 'learning_rate': '0.0002', 'epoch': '0.1'}
+...
+{'loss': '0.137', 'grad_norm': '0.453', 'learning_rate': '8e-07', 'epoch': '5'}
+[8/8] Saving adapter...
+  Loss: 0.2606 | Runtime: 171s | Size: 83.3 MB
+  Uploaded to s3://genai-models-XXXX/anyvc-startup-lora/
+
+Done! Serve with vLLM --enable-lora
+Key things to notice from the output:
+
+Trainable: 17.6M (0.20%) - Only 17.6 million parameters were trained out of 8.9 billion total. That's the efficiency of LoRA.
+Loss: 2.12 → 0.13 - The model's error dropped significantly, meaning it learned the structured output format from the training data.
+Runtime: ~3 minutes - Training completed in under 3 minutes on a single GPU.
+Size: 83.3 MB - The total output includes the 70MB adapter weights plus tokenizer files.
+Verify the Adapter in S3
+Once training completes, verify the adapter was uploaded:
+
+1
+aws s3 ls s3://${S3_BUCKET_NAME}/anyvc-startup-lora/
+
+2026-06-01 13:45:01        220 README.md
+2026-06-01 13:45:01        735 adapter_config.json
+2026-06-01 13:45:02   70588000 adapter_model.safetensors
+2026-06-01 13:45:02   16753777 tekken.json
+The adapter weights file (adapter_model.safetensors) is only ~70MB compared to the base model's ~10GB.
+
+Understanding the Training Curve
+The loss progression tells you how well the model is learning:
+
+Epoch	Loss	What's happening
+0-1	2.1 → 1.0	Rapid learning of the output structure
+1-2	1.0 → 0.7	Learning domain-specific patterns
+2-3	0.7 → 0.4	Refining evaluation quality
+3-5	0.4 → 0.13	Polishing style and consistency
+A final loss of ~0.13 with 97%+ token accuracy indicates the model has learned the VC evaluation format well without overfitting.
+
+********************************************************************************************************************************************************************
+
+Deploy with LoRA
+Serving the LoRA Adapter with vLLM
+vLLM natively supports serving LoRA adapters alongside the base model. This means you can:
+
+Serve the base model and fine-tuned adapter from the same deployment
+Switch between them per-request using the model parameter
+Load multiple adapters for different use cases simultaneously
+Hot-swap adapters without restarting the server
+Deploy vLLM with LoRA Enabled
+This deployment is similar to the one from the Serve a Model section, with the addition of LoRA-specific configuration. The manifest deploys:
+
+PersistentVolume + PersistentVolumeClaim - mounts the S3 bucket containing both the base model and LoRA adapter
+Service - exposes vLLM on port 8000
+Deployment - runs vLLM with LoRA enabled
+Apply the manifest:
+
+1
+2
+# Substitute environment variables and apply
+envsubst < 600-finetuning/vllm-with-lora.yaml | kubectl apply -f -
+
+Key LoRA Configuration
+The only new addition compared to the standard vLLM deployment are these flags:
+
+Flag	Description
+--enable-lora	Enables LoRA adapter serving
+--max-lora-rank=16	Maximum LoRA rank supported (must match training)
+--lora-modules={"name":"anyvc-startup-expert","path":"/s3/anyvc-startup-lora","base_model_name":"ministral"}	Registers the adapter with a name, S3 path, and base model reference
+This exposes two models via the API:
+
+ministral - The original Ministral-3-8B model
+anyvc-startup-expert - The fine-tuned LoRA adapter
+Wait for Deployment
+Wait for the pod to become ready, then check the recent logs. The pod stays in 0/1 while vLLM loads the model from S3 and the health check passes; it reports ready (1/1) once the model is fully loaded. This takes about 3 minutes:
+
+1
+kubectl wait --for=condition=ready pod -l model=anyvc --timeout=600s && kubectl logs -l model=anyvc --tail=50
+
+When the wait returns condition met, the model is fully loaded and ready to serve requests.
+
+Verify Available Models
+Port-forward to the vLLM service:
+
+1
+kubectl port-forward svc/vllm-serve-svc 8000:8000
+
+Open a new terminal and list the available models:
+
+1
+curl -s http://localhost:8000/v1/models | python3 -m json.tool
+
+You should see both models listed - the base model and the LoRA adapter:
+
+{
+  "data": [
+    {
+      "id": "ministral",
+      "root": "s3://genai-models-.../Ministral-3-8B-Instruct-2512/",
+      "parent": null
+    },
+    {
+      "id": "anyvc-startup-expert",
+      "root": "/s3/anyvc-startup-lora",
+      "parent": "ministral"
+    }
+  ]
+}
+Notice that anyvc-startup-expert has "parent": "ministral" - confirming it's a LoRA adapter loaded on top of the base model.
+
+The deployment is ready. Let's compare the outputs.
+
+********************************************************************************************************************************************************************************************
+
+Compare Results
+Base Model vs. Fine-Tuned Adapter
+We'll send the same startup pitch to both models and compare the outputs. Both requests go to the same vLLM deployment on the same GPU. The only difference is the "model" parameter:
+
+"model": "ministral" - responds using the original model weights
+"model": "anyvc-startup-expert" - responds using the original weights + LoRA adapter
+Run both commands and compare:
+
+Run these curl commands in the new terminal tab you opened earlier.
+
+We'll use the same prompt for both requests so you can clearly see how the adapter changes the model's behavior:
+
+Base Model
+1
+2
+3
+4
+5
+6
+7
+curl -s http://localhost:8000/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "ministral",
+    "messages": [{"role": "user", "content": "We are building TalentPulse, an AI recruiting platform specifically for nurses. Hospitals pay $5K per successful placement. We have placed 40 nurses across 8 hospitals in 3 months, generating $200K in revenue."}],
+    "max_tokens": 512
+  }' | python3 -c "import sys,json; print(json.load(sys.stdin)['choices'][0]['message']['content'])"
+
+Fine-Tuned Adapter (same prompt)
+1
+2
+3
+4
+5
+6
+7
+curl -s http://localhost:8000/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "anyvc-startup-expert",
+    "messages": [{"role": "user", "content": "We are building TalentPulse, an AI recruiting platform specifically for nurses. Hospitals pay $5K per successful placement. We have placed 40 nurses across 8 hospitals in 3 months, generating $200K in revenue."}],
+    "max_tokens": 512
+  }' | python3 -c "import sys,json; print(json.load(sys.stdin)['choices'][0]['message']['content'])"
+
+What to Look For
+Base Model	Fine-Tuned Adapter
+Structure	Unstructured, rambling	Consistent sections (Verdict, Strengths, Risks, etc.)
+Relevance	Generic business advice	Specific, grounded evaluation of the pitch
+Tone	Varies wildly	Direct, analytical, investor-grade
+Length	Unpredictable	Concise and focused
+The fine-tuned adapter output will look similar to this (the exact response will vary with each run):
+
+**Verdict: Invest** - Strong traction and clear product-market fit in a large, growing market.
+
+**Market Potential:** US nurse shortage is projected at 300K+ by 2030. Healthcare staffing
+industry is $50B+ and growing.
+
+**Strengths:**
+- $200K revenue from 40 placements = impressive conversion and price point
+- Nurse shortages are universal and growing
+- $5K/placement is justified by traditional recruiting costs ($10-20K)
+- 8 hospitals in 3 months shows rapid partner acquisition
+
+**Risks / Concerns:**
+- Nurse recruiting is seasonal
+- Hospitals may negotiate price or switch to existing agencies
+- AI accuracy for nurse fit prediction needs validation
+
+**Differentiation:** Generic recruiting platforms don't understand nurse-specific needs.
+Purpose-built for nurses is a clear wedge.
+
+**Suggestions:**
+- Add a retention program to reduce hospital nurse turnover
+- Build a talent pipeline: engage nurses proactively
+- Raise price to $7-8K by demonstrating quality savings
+- Expand to other healthcare roles (PTs, RTs, PAs)
+Try Your Own Startup Pitch
+Replace the pitch text with your own idea and see how the fine-tuned model evaluates it:
+
+1
+2
+3
+4
+5
+6
+7
+curl -s http://localhost:8000/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "anyvc-startup-expert",
+    "messages": [{"role": "user", "content": "YOUR STARTUP PITCH HERE"}],
+    "max_tokens": 512
+  }' | python3 -c "import sys,json; print(json.load(sys.stdin)['choices'][0]['message']['content'])"
+
+What You Achieved
+With only 200 training examples and ~3 minutes of GPU time, you adapted a general-purpose language model into a domain-specific expert. The same base model, the same infrastructure, the same API - just a 70MB adapter file that changes the output behavior.
+
+LoRA fine-tuning on Kubernetes lets you train in minutes on a single GPU, deploy the adapter alongside the base model, and switch between behaviors per-request without restarting the server.
+
+
+
+
+
+
