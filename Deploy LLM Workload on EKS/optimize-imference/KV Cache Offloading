@@ -1,0 +1,43 @@
+KV Cache Offloading
+In this module, you'll learn how to accelerate LLM inference on Amazon EKS using LMCache , a high-performance KV cache management layer that persists attention key/value tensors beyond GPU memory into tiered storage (CPU memory and remote backends).
+
+While standard vLLM includes automatic prefix caching within GPU memory and a native CPU offloading connector for preemption avoidance, LMCache extends this with a dedicated content-addressable caching layer that makes prefix reuse durable across pod restarts and shareable across multiple vLLM instances via remote backends. By reusing the KV cache of previously seen prefixes instead of recomputing them, LMCache delivers significant Time-To-First-Token (TTFT) improvements for workloads with repeated or overlapping prompts (RAG, chatbots, shared system prompts, tool definitions), and enables cross-pod cache sharing in production deployments.
+
+Note: These gains are workload-dependent. LMCache is most effective when cache hit rates are high, and may add slight overhead for requests with no prefix reuse.
+
+Why LMCache?
+Modern LLM inference spends a significant portion of GPU time on prefill compute: each request runs attention over its entire prompt to produce a KV cache, which vLLM holds in GPU memory for the duration of that request. vLLM does include built-in prefix caching that can reuse KV entries across requests on the same instance, and it also has a native CPU offloading connector for preemption avoidance and throughput improvement. However, vLLM's built-in caching does not persist across pod restarts and is not shared across instances.
+
+For workloads with repeated or overlapping text like multi-turn chat, RAG (where the same retrieved passages appear across queries), system prompts, tool definitions, and long document Q&A, this recomputation adds up. The GPU spends cycles regenerating KV tensors it has already computed before.
+
+LMCache  addresses this by plugging into vLLM's KV connector interface to add a content-addressable caching layer. vLLM already supports CPU memory as a swap target for GPU overflow, but LMCache's CPU tier (L1) is purpose-built for cross-request prefix reuse: it stores KV tensors in hash-indexed, chunked pinned memory with LRU (Least Recently Used) eviction, and can asynchronously write through to a shared remote backend like Valkey (L2). This means cached prefixes survive GPU evictions, and with L2 enabled, they also survive pod restarts and can be shared across multiple vLLM instances. When a request arrives with a prefix that matches cached entries, LMCache loads them from L1 or L2 instead of recomputing on the GPU. In this workshop's test (90% prompt overlap on a 4K-token prompt), this produces a 3.6× TTFT improvement. The actual speedup varies with prompt length, overlap ratio, and cache tier. Longer prompts with higher overlap see larger gains; requests with no prefix reuse see no benefit and may incur a small overhead from the cache lookup.
+
+Tiered KV cache architecture
+LMCache extends vLLM with a multi-level KV cache hierarchy: L0 GPU VRAM → L1 CPU RAM → L2 remote Valkey/Redis. KV tensors flow between levels based on cache hits and misses, keeping frequently accessed data close to the GPU while persisting less recently used data in larger, lower-cost storage tiers.
+
+L0, GPU VRAM: vLLM's native KV cache, the fastest level (~0.01 ms access). Capacity is bounded by GPU memory minus model weights (≈ 27 GB of 48 GB on an L40S). Holds only the most recently accessed sequences.
+
+L1, CPU RAM: Local CPU memory on the same pod, configured via LMCACHE_LOCAL_CPU=True and LMCACHE_MAX_LOCAL_CPU_SIZE=4.0. Accessed in ~0.1–1 ms. Populated on every cold request (alongside L2) and read first on subsequent requests.
+
+L2, Remote Valkey: Shared remote cache accessible by all vLLM pods, configured via LMCACHE_REMOTE_URL=rediss://.... Access latency ~1–5 ms over the network; transfer rate ~0.2 GB/s. Persists across pod restarts and is read only when L1 misses (fresh pod, crashed replica, autoscaling new replica).
+
+Module overview
+This module guides you through deploying tiered KV caching with LMCache on EKS, divided into two sequential sections:
+
+LMCache L1, CPU RAM Offloading
+
+Deploy a vLLM pod with LMCache enabled on a g6e.xlarge (L40S) GPU node
+Configure the L1 CPU RAM level to extend GPU KV cache capacity
+Load the Ministral-3-8B-Instruct-2512 model directly from S3 via Run:ai Model Streamer
+Measure Cold vs. Warm TTFT with 90% prompt overlap
+Understand the 3.6× speedup (0.432 s → 0.120 s) on cached prompts
+LMCache L2, Remote Cache Sharing with Valkey
+
+Use the pre-provisioned Amazon ElastiCache Serverless (Valkey) cluster in the EKS VPC
+Add the L2 remote level on top of L1 via LMCACHE_REMOTE_URL (TLS rediss://)
+Verify the L2 write path via LMCache put_time logs and Valkey DBSIZE
+Prove the L2 read path via pod delete and redeploy. The fresh pod fetches 529 MB of KV cache (4,096 tokens) from Valkey with log signature need to load: 4096
+Understand when L2 helps (multi-pod, long contexts, shared prompts) and when it doesn't (single short prompt)
+By the end of this module, you'll understand how to deploy, configure, and validate a production-grade tiered KV cache on EKS, and when the extra complexity of a remote L2 level pays off versus a simpler single-pod L1 setup.
+
+Start by deploying the L1 CPU RAM level with LMCache on a single vLLM pod.
