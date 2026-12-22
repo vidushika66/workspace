@@ -1,0 +1,27 @@
+Ray Dashboard
+While the Ray cluster initializes and loads the large language model into memory (which takes a few minutes), let's monitor the cluster's status through the Ray Dashboard. The dashboard provides visibility into jobs, actors, and overall cluster health.
+
+First, set up port forwarding to access the Ray Dashboard:
+
+1
+kubectl port-forward $(kubectl get pods -l ray.io/node-type=head -o name) 8265:8265
+
+To access the dashboard, click on the Open in Browser option that appears after running the port-forward command.
+
+Accessing the Ray Dashboard
+
+On the Serve tab, once the deployment is complete you should see all three status indicators green: Controller HEALTHY, Proxy HEALTHY, and Application RUNNING. Under Applications / Deployments, the mistral application runs two deployments: LLMServer:ministral (the vLLM engine serving the model) and OpenAiIngress (the OpenAI-compatible HTTP endpoint).
+
+This initialization takes around 5 minutes, as the worker pulls the model weights from S3 and vLLM loads them into GPU memory. While you wait, feel free to explore the other dashboard tabs.
+
+Ray Dashboard
+
+After the deployment shows as READY, let's check the Ray services. Press Ctrl+C to terminate the port-forwarding, then run the following command:
+
+1
+kubectl get svc | grep vllm
+
+NAME                             TYPE        CLUSTER-IP       EXTERNAL-IP   PORT(S)                                                                       AGE
+vllm-head-svc                    ClusterIP   172.20.92.147    <none>        44217/TCP,10001/TCP,44227/TCP,8265/TCP,52365/TCP,6379/TCP,8080/TCP,8000/TCP   23m
+vllm-raycluster-nrfbl-head-svc   ClusterIP   172.20.107.130   <none>        44217/TCP,10001/TCP,44227/TCP,8265/TCP,52365/TCP,6379/TCP,8080/TCP,8000/TCP   23m
+vllm-serve-svc                   ClusterIP   172.20.86.98     <none>        8000/TCP                             
