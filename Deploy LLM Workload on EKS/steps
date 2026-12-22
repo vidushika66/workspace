@@ -1,0 +1,428 @@
+2-user:~/environment:$ # Verify your cluster connection.
+kubectl get pods --all-namespaces
+NAMESPACE     NAME                                                        READY   STATUS    RESTARTS   AGE
+kube-system   metrics-server-b65dbb597-9pxxg                              1/1     Running   0          13h
+kube-system   metrics-server-b65dbb597-z5tfw                              1/1     Running   0          13h
+kube-system   s3-csi-controller-6d4f8b7659-2xtm7                          1/1     Running   0          13h
+kube-system   s3-csi-node-662jh                                           3/3     Running   0          13h
+kube-system   s3-csi-node-bht9z                                           3/3     Running   0          13h
+monitoring    grafana-operator-5b84df8bc8-v47m6                           1/1     Running   0          13h
+monitoring    kube-prometheus-stack-grafana-7d96c486b6-5rtmp              3/3     Running   0          13h
+monitoring    kube-prometheus-stack-kube-state-metrics-78dbb76746-blkbp   1/1     Running   0          13h
+monitoring    kube-prometheus-stack-operator-859c97557d-5wfgd             1/1     Running   0          13h
+monitoring    kube-prometheus-stack-prometheus-node-exporter-76sqr        1/1     Running   0          13h
+monitoring    kube-prometheus-stack-prometheus-node-exporter-jnwdb        1/1     Running   0          13h
+monitoring    prometheus-kube-prometheus-stack-prometheus-0               2/2     Running   0          13h
+ec2-user:~/environment:$ export MY_IP=157.49.59.68
+ec2-user:~/environment:$ kubectl patch ingressclassparams alb --type=merge -p "{\"spec\":{\"inboundCIDRs\":[\"${MY_IP}/32\"]}}"
+ingressclassparams.eks.amazonaws.com/alb patched
+ec2-user:~/environment:$ # View General-Purpose NodePool nodes
+kubectl get nodes -l karpenter.sh/nodepool=general-purpose
+NAME                  STATUS   ROLES    AGE   VERSION
+i-07c799381dadca6a0   Ready    <none>   13h   v1.36.5-eks-577a51e
+ec2-user:~/environment:$ # View System NodePool nodes
+kubectl get nodes -l karpenter.sh/nodepool=system
+NAME                  STATUS   ROLES    AGE   VERSION
+i-03b8ee1aeeac0adcf   Ready    <none>   13h   v1.36.5-eks-577a51e
+ec2-user:~/environment:$ # Check monitoring stack pods and their node placement
+kubectl get pods -n monitoring -o wide
+NAME                                                        READY   STATUS    RESTARTS   AGE   IP            NODE                  NOMINATED NODE   READINESS GATES
+grafana-operator-5b84df8bc8-v47m6                           1/1     Running   0          13h   10.0.46.199   i-03b8ee1aeeac0adcf   <none>           <none>
+kube-prometheus-stack-grafana-7d96c486b6-5rtmp              3/3     Running   0          13h   10.0.46.200   i-03b8ee1aeeac0adcf   <none>           <none>
+kube-prometheus-stack-kube-state-metrics-78dbb76746-blkbp   1/1     Running   0          13h   10.0.46.196   i-03b8ee1aeeac0adcf   <none>           <none>
+kube-prometheus-stack-operator-859c97557d-5wfgd             1/1     Running   0          13h   10.0.46.195   i-03b8ee1aeeac0adcf   <none>           <none>
+kube-prometheus-stack-prometheus-node-exporter-76sqr        1/1     Running   0          13h   10.0.36.162   i-03b8ee1aeeac0adcf   <none>           <none>
+kube-prometheus-stack-prometheus-node-exporter-jnwdb        1/1     Running   0          13h   10.0.59.45    i-07c799381dadca6a0   <none>           <none>
+prometheus-kube-prometheus-stack-prometheus-0               2/2     Running   0          13h   10.0.46.198   i-03b8ee1aeeac0adcf   <none>           <none>
+ec2-user:~/environment:$ kubectl get pods -n monitoring -o jsonpath='{range .items[*]}{.metadata.name}{"\t"}{.spec.nodeName}{"\n"}{end}' | while read pod node; do
+  echo "Pod: $pod -> Node: $node ($(kubectl get node $node -o jsonpath='{.metadata.labels.karpenter\.sh/nodepool}' 2>/dev/null || echo 'unknown'))"
+done
+Pod: grafana-operator-5b84df8bc8-v47m6 -> Node: i-03b8ee1aeeac0adcf (system)
+Pod: kube-prometheus-stack-grafana-7d96c486b6-5rtmp -> Node: i-03b8ee1aeeac0adcf (system)
+Pod: kube-prometheus-stack-kube-state-metrics-78dbb76746-blkbp -> Node: i-03b8ee1aeeac0adcf (system)
+Pod: kube-prometheus-stack-operator-859c97557d-5wfgd -> Node: i-03b8ee1aeeac0adcf (system)
+Pod: kube-prometheus-stack-prometheus-node-exporter-76sqr -> Node: i-03b8ee1aeeac0adcf (system)
+Pod: kube-prometheus-stack-prometheus-node-exporter-jnwdb -> Node: i-07c799381dadca6a0 (general-purpose)
+Pod: prometheus-kube-prometheus-stack-prometheus-0 -> Node: i-03b8ee1aeeac0adcf (system)
+ec2-user:~/environment:$ # Check the model download job
+kubectl get job model-download -o wide
+NAME             STATUS     COMPLETIONS   DURATION   AGE   CONTAINERS   IMAGES             SELECTOR
+model-download   Complete   1/1           8m7s       13h   download     python:3.11-slim   batch.kubernetes.io/controller-uid=b9ecd233-44dd-4cf5-ba5c-0391e52c8d38
+ec2-user:~/environment:$ kubectl get pod -l job-name=model-download -o jsonpath='{range .items[*]}{.metadata.name}{"\t"}{.spec.nodeName}{"\n"}{end}' | while read pod node; do
+  echo "Pod: $pod -> Node: $node ($(kubectl get node $node -o jsonpath='{.metadata.labels.karpenter\.sh/nodepool}' 2>/dev/null || echo 'general-purpose'))"
+done
+ec2-user:~/environment:$ # Check GPU NodePool configuration
+kubectl get nodepool/gpu
+
+# View the custom GPU NodeClass optimized for SOCI
+kubectl get nodeclass/gpu
+NAME   NODECLASS   NODES   READY   AGE
+gpu    gpu         0       True    13h
+NAME   ROLE                                                      READY   AGE
+gpu    genai-workshop-eks-node-role-20261221153019098600000001   True    13h
+ec2-user:~/environment:$ kubectl get nodeclass gpu -o yaml | grep -A 3 capacityReservationSelectorTerms
+  capacityReservationSelectorTerms:
+  - id: cr-03c8742ba26bb1d1c
+  - id: cr-0c80eb8ec85af716c
+  ephemeralStorage:
+ec2-user:~/environment:$ # Deploy nvidia-smi test to trigger GPU node provisioning
+cat << EOF | kubectl apply -f -
+apiVersion: v1
+kind: Pod
+metadata:
+  name: nvidia-smi
+spec:
+  tolerations:
+  - key: "nvidia.com/gpu"
+    operator: "Exists"
+    effect: "NoSchedule"
+  nodeSelector:
+    karpenter.sh/nodepool: gpu
+  containers:
+  - name: nvidia-smi
+    image: public.ecr.aws/amazonlinux/amazonlinux:2023-minimal
+    command: ["nvidia-smi"]
+    resources:
+      limits:
+        nvidia.com/gpu: 1
+  restartPolicy: OnFailure
+EOF
+pod/nvidia-smi created
+ec2-user:~/environment:$ kubectl get pods
+NAME         READY   STATUS    RESTARTS   AGE
+nvidia-smi   0/1     Pending   0          17s
+ec2-user:~/environment:$ # Blocks until the pod reaches Succeeded
+kubectl wait --for=jsonpath='{.status.phase}'=Succeeded pod/nvidia-smi --timeout=300s
+pod/nvidia-smi condition met
+ec2-user:~/environment:$ kubectl get pods
+NAME         READY   STATUS      RESTARTS   AGE
+nvidia-smi   0/1     Completed   0          59s
+ec2-user:~/environment:$ kubectl logs nvidia-smi
+Tue Dec 22 05:18:23 2026       
++-----------------------------------------------------------------------------------------+
+| NVIDIA-SMI 580.196.11             Driver Version: 580.196.11     CUDA Version: 13.0     |
++-----------------------------------------+------------------------+----------------------+
+| GPU  Name                 Persistence-M | Bus-Id          Disp.A | Volatile Uncorr. ECC |
+| Fan  Temp   Perf          Pwr:Usage/Cap |           Memory-Usage | GPU-Util  Compute M. |
+|                                         |                        |               MIG M. |
+|=========================================+========================+======================|
+|   0  NVIDIA L40S                    On  |   00000000:30:00.0 Off |                    0 |
+| N/A   69C    P0            106W /  350W |       0MiB /  46068MiB |      0%      Default |
+|                                         |                        |                  N/A |
++-----------------------------------------+------------------------+----------------------+
+
++-----------------------------------------------------------------------------------------+
+| Processes:                                                                              |
+|  GPU   GI   CI              PID   Type   Process name                        GPU Memory |
+|        ID   ID                                                               Usage      |
+|=========================================================================================|
+|  No running processes found                                                             |
++-----------------------------------------------------------------------------------------+
+ec2-user:~/environment:$ # Set up environment variables for your deployment
+# AWS_REGION is already set in the workshop environment
+# Get the account ID and construct the S3 bucket name
+export AWS_ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
+export S3_BUCKET_NAME="genai-models-${AWS_ACCOUNT_ID}"
+
+echo "AWS Account ID: $AWS_ACCOUNT_ID"
+echo "AWS Region: $AWS_REGION"
+echo "S3 Bucket: $S3_BUCKET_NAME"
+AWS Account ID: 114711645530
+AWS Region: us-east-2
+S3 Bucket: genai-models-114711645530
+ec2-user:~/environment:$ # List the model files in the S3 bucket
+aws s3 ls s3://${S3_BUCKET_NAME}/Ministral-3-8B-Instruct-2512/ --recursive
+2026-12-21 15:30:21          0 Ministral-3-8B-Instruct-2512/
+2026-12-21 15:56:00      20311 Ministral-3-8B-Instruct-2512/README.md
+2026-12-21 15:56:00       2361 Ministral-3-8B-Instruct-2512/SYSTEM_PROMPT.txt
+2026-12-21 15:55:59       1903 Ministral-3-8B-Instruct-2512/config.json
+2026-12-21 15:56:00 10420633176 Ministral-3-8B-Instruct-2512/consolidated.safetensors
+2026-12-21 15:55:59        131 Ministral-3-8B-Instruct-2512/generation_config.json
+2026-12-21 15:55:59     103195 Ministral-3-8B-Instruct-2512/model.safetensors.index.json
+2026-12-21 15:55:59       1185 Ministral-3-8B-Instruct-2512/params.json
+2026-12-21 15:55:59        976 Ministral-3-8B-Instruct-2512/processor_config.json
+2026-12-21 15:56:00   16753784 Ministral-3-8B-Instruct-2512/tekken.json
+2026-12-21 15:56:00   17077420 Ministral-3-8B-Instruct-2512/tokenizer.json
+2026-12-21 15:56:00      21917 Ministral-3-8B-Instruct-2512/tokenizer_config.json
+ec2-user:~/environment:$ # Use envsubst to replace the S3 bucket placeholder with your actual bucket name
+envsubst < 100-vllm/vllm-deployment.yml > /tmp/vllm-temp.yml && mv /tmp/vllm-temp.yml 100-vllm/vllm-deployment.yml
+
+# Verify the substitution worked
+cat 100-vllm/vllm-deployment.yml | grep -A 2 "model=s3://"
+
+# Apply the deployment
+kubectl apply -f 100-vllm/vllm-deployment.yml
+            - '--model=s3://genai-models-114711645530/Ministral-3-8B-Instruct-2512/'
+            - '--served-model-name=ministral'
+            - '--load-format=runai_streamer'
+service/vllm-serve-svc created
+deployment.apps/mistral created
+ec2-user:~/environment:$ # Wait for the pod to be ready, then show the most recent logs
+kubectl wait --for=condition=Ready pod -l model=mistral --timeout=300s && kubectl logs -l model=mistral --tail=50
+# Check for existing GPU nodes
+kubectl wait node --for=condition=Ready -l karpenter.sh/nodepool=gpu
+
+# Wait for the pod to be ready, then show the most recent logskubectl wait --for=condition=Ready pod -l model=mistral --timeout=300s && kubectl logs -l model=mistral --tail=50
+pod/mistral-6c4c56c747-zcmjs condition met
+(EngineCore pid=103) INFO 12-22 05:28:41 [gpu_model_runner.py:5920] Encoder cache will be initialized with a budget of 8192 tokens, and profiled with 2 image items of the maximum feature size.
+(EngineCore pid=103) WARNING 12-22 05:28:41 [op.py:290] Priority not set for op rms_norm, using native implementation.
+(EngineCore pid=103) INFO 12-22 05:28:50 [gpu_worker.py:462] Available KV cache memory: 27.91 GiB
+(EngineCore pid=103) INFO 12-22 05:28:50 [kv_cache_utils.py:1710] GPU KV cache size: 215,152 tokens
+(EngineCore pid=103) INFO 12-22 05:28:50 [kv_cache_utils.py:1711] Maximum concurrency for 8,192 tokens per request: 26.26x
+(EngineCore pid=103) INFO 12-22 05:28:50 [kernel_warmup.py:44] Skipping FlashInfer autotune because it is disabled.
+(EngineCore pid=103) INFO 12-22 05:28:50 [jit_monitor.py:54] Kernel JIT monitor activated — Triton JIT compilations during inference will be logged as warnings.
+(EngineCore pid=103) INFO 12-22 05:28:50 [core.py:306] init engine (profile, create kv cache, warmup model) took 9.21 s
+(EngineCore pid=103) WARNING 12-22 05:28:50 [vllm.py:942] Enforce eager set, disabling torch.compile and CUDAGraphs. This is equivalent to setting -cc.mode=none -cc.cudagraph_mode=none
+(EngineCore pid=103) WARNING 12-22 05:28:50 [vllm.py:960] Inductor compilation was disabled by user settings, optimizations settings that are only active during inductor compilation will be ignored.
+(EngineCore pid=103) INFO 12-22 05:28:50 [kernel.py:212] Final IR op priority after setting platform defaults: IrOpPriorityConfig(rms_norm=['vllm_c', 'native'], fused_add_rms_norm=['vllm_c', 'native'])
+(EngineCore pid=103) INFO 12-22 05:28:50 [vllm.py:1135] Cudagraph is disabled under eager mode
+(APIServer pid=10) INFO 12-22 05:28:50 [api_server.py:613] Supported tasks: ['generate']
+(APIServer pid=10) INFO 12-22 05:28:51 [parser_manager.py:202] "auto" tool choice has been enabled.
+(APIServer pid=10) INFO 12-22 05:28:51 [base.py:224] Multi-modal warmup completed in 0.166s
+(APIServer pid=10) INFO 12-22 05:28:51 [base.py:224] Readonly multi-modal warmup completed in 0.154s
+(APIServer pid=10) INFO 12-22 05:28:51 [api_server.py:617] Starting vLLM server on http://0.0.0.0:8000
+(APIServer pid=10) INFO 12-22 05:28:51 [launcher.py:37] Available routes are:
+(APIServer pid=10) INFO 12-22 05:28:51 [launcher.py:46] Route: /openapi.json, Methods: GET, HEAD
+(APIServer pid=10) INFO 12-22 05:28:51 [launcher.py:46] Route: /docs, Methods: GET, HEAD
+(APIServer pid=10) INFO 12-22 05:28:51 [launcher.py:46] Route: /docs/oauth2-redirect, Methods: GET, HEAD
+(APIServer pid=10) INFO 12-22 05:28:51 [launcher.py:46] Route: /redoc, Methods: GET, HEAD
+(APIServer pid=10) INFO 12-22 05:28:51 [launcher.py:46] Route: /tokenize, Methods: POST
+(APIServer pid=10) INFO 12-22 05:28:51 [launcher.py:46] Route: /detokenize, Methods: POST
+(APIServer pid=10) INFO 12-22 05:28:51 [launcher.py:46] Route: /load, Methods: GET
+(APIServer pid=10) INFO 12-22 05:28:51 [launcher.py:46] Route: /version, Methods: GET
+(APIServer pid=10) INFO 12-22 05:28:51 [launcher.py:46] Route: /health, Methods: GET
+(APIServer pid=10) INFO 12-22 05:28:51 [launcher.py:46] Route: /metrics, Methods: GET
+(APIServer pid=10) INFO 12-22 05:28:51 [launcher.py:46] Route: /v1/models, Methods: GET
+(APIServer pid=10) INFO 12-22 05:28:51 [launcher.py:46] Route: /ping, Methods: GET
+(APIServer pid=10) INFO 12-22 05:28:51 [launcher.py:46] Route: /ping, Methods: POST
+(APIServer pid=10) INFO 12-22 05:28:51 [launcher.py:46] Route: /invocations, Methods: POST
+(APIServer pid=10) INFO 12-22 05:28:51 [launcher.py:46] Route: /v1/chat/completions, Methods: POST
+(APIServer pid=10) INFO 12-22 05:28:51 [launcher.py:46] Route: /v1/chat/completions/batch, Methods: POST
+(APIServer pid=10) INFO 12-22 05:28:51 [launcher.py:46] Route: /v1/responses, Methods: POST
+(APIServer pid=10) INFO 12-22 05:28:51 [launcher.py:46] Route: /v1/responses/{response_id}, Methods: GET
+(APIServer pid=10) INFO 12-22 05:28:51 [launcher.py:46] Route: /v1/responses/{response_id}/cancel, Methods: POST
+(APIServer pid=10) INFO 12-22 05:28:51 [launcher.py:46] Route: /v1/completions, Methods: POST
+(APIServer pid=10) INFO 12-22 05:28:51 [launcher.py:46] Route: /v1/messages, Methods: POST
+(APIServer pid=10) INFO 12-22 05:28:51 [launcher.py:46] Route: /v1/messages/count_tokens, Methods: POST
+(APIServer pid=10) INFO 12-22 05:28:51 [launcher.py:46] Route: /inference/v1/generate, Methods: POST
+(APIServer pid=10) INFO 12-22 05:28:51 [launcher.py:46] Route: /scale_elastic_ep, Methods: POST
+(APIServer pid=10) INFO 12-22 05:28:51 [launcher.py:46] Route: /is_scaling_elastic_ep, Methods: POST
+(APIServer pid=10) INFO 12-22 05:28:51 [launcher.py:46] Route: /generative_scoring, Methods: POST
+(APIServer pid=10) INFO 12-22 05:28:51 [launcher.py:46] Route: /v1/chat/completions/render, Methods: POST
+(APIServer pid=10) INFO 12-22 05:28:51 [launcher.py:46] Route: /v1/completions/render, Methods: POST
+(APIServer pid=10) INFO:     Started server process [10]
+(APIServer pid=10) INFO:     Waiting for application startup.
+(APIServer pid=10) INFO:     Application startup complete.
+(APIServer pid=10) INFO:     10.0.19.223:43338 - "GET /v1/models HTTP/1.1" 200 OK
+ec2-user:~/environment:$ # Check for existing GPU nodes
+ec2-user:~/environment:$ kubectl wait node --for=condition=Ready -l karpenter.sh/nodepool=gpu
+node/i-0a28f32fb4a62e7a2 condition met
+ec2-user:~/environment:$ 
+ec2-user:~/environment:$ # Wait for the pod to be ready, then show the most recent logskubectl wait --for=condition=Ready pod -l model=mistral --timeout=300s && kubectl logs -l model=mistral --tail=50
+ec2-user:~/environment:$ # Wait for the pod to be ready, then show the most recent logs
+kubectl wait --for=condition=Ready pod -l model=mistral --timeout=300s && kubectl logs -l model=mistral --tail=50
+pod/mistral-6c4c56c747-zcmjs condition met
+(EngineCore pid=103) INFO 12-22 05:28:50 [kernel.py:212] Final IR op priority after setting platform defaults: IrOpPriorityConfig(rms_norm=['vllm_c', 'native'], fused_add_rms_norm=['vllm_c', 'native'])
+(EngineCore pid=103) INFO 12-22 05:28:50 [vllm.py:1135] Cudagraph is disabled under eager mode
+(APIServer pid=10) INFO 12-22 05:28:50 [api_server.py:613] Supported tasks: ['generate']
+(APIServer pid=10) INFO 12-22 05:28:51 [parser_manager.py:202] "auto" tool choice has been enabled.
+(APIServer pid=10) INFO 12-22 05:28:51 [base.py:224] Multi-modal warmup completed in 0.166s
+(APIServer pid=10) INFO 12-22 05:28:51 [base.py:224] Readonly multi-modal warmup completed in 0.154s
+(APIServer pid=10) INFO 12-22 05:28:51 [api_server.py:617] Starting vLLM server on http://0.0.0.0:8000
+(APIServer pid=10) INFO 12-22 05:28:51 [launcher.py:37] Available routes are:
+(APIServer pid=10) INFO 12-22 05:28:51 [launcher.py:46] Route: /openapi.json, Methods: GET, HEAD
+(APIServer pid=10) INFO 12-22 05:28:51 [launcher.py:46] Route: /docs, Methods: GET, HEAD
+(APIServer pid=10) INFO 12-22 05:28:51 [launcher.py:46] Route: /docs/oauth2-redirect, Methods: GET, HEAD
+(APIServer pid=10) INFO 12-22 05:28:51 [launcher.py:46] Route: /redoc, Methods: GET, HEAD
+(APIServer pid=10) INFO 12-22 05:28:51 [launcher.py:46] Route: /tokenize, Methods: POST
+(APIServer pid=10) INFO 12-22 05:28:51 [launcher.py:46] Route: /detokenize, Methods: POST
+(APIServer pid=10) INFO 12-22 05:28:51 [launcher.py:46] Route: /load, Methods: GET
+(APIServer pid=10) INFO 12-22 05:28:51 [launcher.py:46] Route: /version, Methods: GET
+(APIServer pid=10) INFO 12-22 05:28:51 [launcher.py:46] Route: /health, Methods: GET
+(APIServer pid=10) INFO 12-22 05:28:51 [launcher.py:46] Route: /metrics, Methods: GET
+(APIServer pid=10) INFO 12-22 05:28:51 [launcher.py:46] Route: /v1/models, Methods: GET
+(APIServer pid=10) INFO 12-22 05:28:51 [launcher.py:46] Route: /ping, Methods: GET
+(APIServer pid=10) INFO 12-22 05:28:51 [launcher.py:46] Route: /ping, Methods: POST
+(APIServer pid=10) INFO 12-22 05:28:51 [launcher.py:46] Route: /invocations, Methods: POST
+(APIServer pid=10) INFO 12-22 05:28:51 [launcher.py:46] Route: /v1/chat/completions, Methods: POST
+(APIServer pid=10) INFO 12-22 05:28:51 [launcher.py:46] Route: /v1/chat/completions/batch, Methods: POST
+(APIServer pid=10) INFO 12-22 05:28:51 [launcher.py:46] Route: /v1/responses, Methods: POST
+(APIServer pid=10) INFO 12-22 05:28:51 [launcher.py:46] Route: /v1/responses/{response_id}, Methods: GET
+(APIServer pid=10) INFO 12-22 05:28:51 [launcher.py:46] Route: /v1/responses/{response_id}/cancel, Methods: POST
+(APIServer pid=10) INFO 12-22 05:28:51 [launcher.py:46] Route: /v1/completions, Methods: POST
+(APIServer pid=10) INFO 12-22 05:28:51 [launcher.py:46] Route: /v1/messages, Methods: POST
+(APIServer pid=10) INFO 12-22 05:28:51 [launcher.py:46] Route: /v1/messages/count_tokens, Methods: POST
+(APIServer pid=10) INFO 12-22 05:28:51 [launcher.py:46] Route: /inference/v1/generate, Methods: POST
+(APIServer pid=10) INFO 12-22 05:28:51 [launcher.py:46] Route: /scale_elastic_ep, Methods: POST
+(APIServer pid=10) INFO 12-22 05:28:51 [launcher.py:46] Route: /is_scaling_elastic_ep, Methods: POST
+(APIServer pid=10) INFO 12-22 05:28:51 [launcher.py:46] Route: /generative_scoring, Methods: POST
+(APIServer pid=10) INFO 12-22 05:28:51 [launcher.py:46] Route: /v1/chat/completions/render, Methods: POST
+(APIServer pid=10) INFO 12-22 05:28:51 [launcher.py:46] Route: /v1/completions/render, Methods: POST
+(APIServer pid=10) INFO:     Started server process [10]
+(APIServer pid=10) INFO:     Waiting for application startup.
+(APIServer pid=10) INFO:     Application startup complete.
+(APIServer pid=10) INFO:     10.0.19.223:43338 - "GET /v1/models HTTP/1.1" 200 OK
+(APIServer pid=10) INFO:     10.0.19.223:43354 - "GET /v1/models HTTP/1.1" 200 OK
+(APIServer pid=10) INFO:     10.0.19.223:56050 - "GET /v1/models HTTP/1.1" 200 OK
+(APIServer pid=10) INFO:     10.0.19.223:56062 - "GET /v1/models HTTP/1.1" 200 OK
+(APIServer pid=10) INFO:     10.0.19.223:54268 - "GET /v1/models HTTP/1.1" 200 OK
+(APIServer pid=10) INFO:     10.0.19.223:54270 - "GET /v1/models HTTP/1.1" 200 OK
+(APIServer pid=10) INFO:     10.0.19.223:36174 - "GET /v1/models HTTP/1.1" 200 OK
+(APIServer pid=10) INFO:     10.0.19.223:36178 - "GET /v1/models HTTP/1.1" 200 OK
+(APIServer pid=10) INFO:     10.0.19.223:39576 - "GET /v1/models HTTP/1.1" 200 OK
+(APIServer pid=10) INFO:     10.0.19.223:39582 - "GET /v1/models HTTP/1.1" 200 OK
+(APIServer pid=10) INFO:     10.0.19.223:51884 - "GET /v1/models HTTP/1.1" 200 OK
+ec2-user:~/environment:$ kubectl port-forward svc/vllm-serve-svc 8000:8000
+Forwarding from 127.0.0.1:8000 -> 8000
+Forwarding from [::1]:8000 -> 8000
+Handling connection for 8000
+
+^Cec2-user:~/environment:$ kubectl port-forward svc/vllm-serve-svc 8000:8000
+Forwarding from 127.0.0.1:8000 -> 8000
+Forwarding from [::1]:8000 -> 8000
+^Cec2-user:~/environment:curl -s http://localhost:8000/v1/completions \ \
+  -H "Content-Type: application/json" \
+  -d "{\"model\": \"ministral\",\"prompt\": \"San Francisco is a city that has\",\"max_tokens\": 7,\"temperature\": 0}" | jq
+ec2-user:~/environment:$ cat 100-vllm/openwebui.yml
+# Open WebUI for the standalone vLLM deployment.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: open-webui
+  namespace: default
+  labels:
+    app: open-webui
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: open-webui
+  template:
+    metadata:
+      labels:
+        app: open-webui
+    spec:
+      nodeSelector:
+        node.kubernetes.io/instance-type: "m5.xlarge"
+      containers:
+      - name: open-webui
+        image: ghcr.io/open-webui/open-webui:v0.11.0
+        ports:
+        - containerPort: 8080
+        resources:
+          requests:
+            cpu: "500m"
+            memory: "500Mi"
+          limits:
+            cpu: "1000m"
+            memory: "1Gi"
+        env:
+        - name: OPENAI_API_BASE_URLS
+          value: "http://vllm-serve-svc:8000/v1"
+        - name: OPENAI_API_KEY
+          value: "dummy"
+        - name: WEBUI_AUTH
+          value: "False"
+        - name: ENABLE_OLLAMA_API
+          value: "False"
+        - name: ENABLE_EVALUATION_ARENA_MODELS
+          value: "False"
+        volumeMounts:
+        - name: webui-volume
+          mountPath: /app/backend/data
+      volumes:
+      - name: webui-volume
+        emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: open-webui
+  namespace: default
+  labels:
+    app: open-webui
+spec:
+  type: ClusterIP
+  selector:
+    app: open-webui
+  ports:
+  - protocol: TCP
+    port: 80
+    targetPort: 8080
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: open-webui-ingress
+  annotations:
+    alb.ingress.kubernetes.io/scheme: internet-facing
+    alb.ingress.kubernetes.io/target-type: ip
+    alb.ingress.kubernetes.io/healthcheck-path: /
+    alb.ingress.kubernetes.io/healthcheck-interval-seconds: '10'
+    alb.ingress.kubernetes.io/healthcheck-timeout-seconds: '9'
+    alb.ingress.kubernetes.io/healthy-threshold-count: '2'
+    alb.ingress.kubernetes.io/unhealthy-threshold-count: '10'
+    alb.ingress.kubernetes.io/success-codes: '200-302'
+    alb.ingress.kubernetes.io/load-balancer-name: open-webui-ingress
+    alb.ingress.kubernetes.io/inbound-cidrs: 0.0.0.0/0
+  labels:
+    app: open-webui-ingress
+spec:
+  ingressClassName: alb
+  rules:
+  - http:
+      paths:
+      - path: /
+        pathType: Prefix
+        backend:
+          service:
+            name: open-webui
+            port:
+              number: 80ekubectl apply -f 100-vllm/openwebui.ymlf 100-vllm/openwebui.yml
+deployment.apps/open-webui created
+service/open-webui created
+ingress.networking.k8s.io/open-webui-ingress created
+ec2-user:~/environment:$ # Wait for the Open WebUI pod to be ready
+kubectl wait --for=condition=ready pod -l app=open-webui --timeout=300s
+
+export OPENWEBUI_URL=$(kubectl get ingress open-webui-ingress -o jsonpath='{.status.loadBalancer.ingress[0].hostname}')
+aws elbv2 wait load-balancer-available --load-balancer-arns $(aws elbv2 describe-load-balancers --query 'LoadBalancers[?DNSName==`'"$OPENWEBUI_URL"'`].LoadBalancerArn' --output text)
+
+echo "Open WebUI is ready and available at: http://${OPENWEBUI_URL}"
+pod/open-webui-6bbb98694d-jwstl condition met
+Open WebUI is ready and available at: http://open-webui-ingress-556544002.us-east-2.elb.amazonaws.com
+ec2-user:~/environment:$ ^C
+ec2-user:~/environment:$ ec2-user:~/environment:$ # View all components in the monitoring namespace
+kubectl get pods -n monitoring
+
+# Check Prometheus deployment
+kubectl get pods -l "app.kubernetes.io/name=prometheus" -n monitoring
+
+# Check Node Exporter DaemonSet
+kubectl get pods -l "app.kubernetes.io/name=prometheus-node-exporter" -n monitoring
+
+# Check Kube State Metrics deployment
+kubectl get pods -l "app.kubernetes.io/name=kube-state-metrics" -n monitoring
+NAME                                                        READY   STATUS    RESTARTS   AGE
+grafana-operator-5b84df8bc8-v47m6                           1/1     Running   0          14h
+kube-prometheus-stack-grafana-7d96c486b6-5rtmp              3/3     Running   0          14h
+kube-prometheus-stack-kube-state-metrics-78dbb76746-blkbp   1/1     Running   0          14h
+kube-prometheus-stack-operator-859c97557d-5wfgd             1/1     Running   0          14h
+kube-prometheus-stack-prometheus-node-exporter-4wtrv        1/1     Running   0          43m
+kube-prometheus-stack-prometheus-node-exporter-76sqr        1/1     Running   0          14h
+kube-prometheus-stack-prometheus-node-exporter-bbcn6        1/1     Running   0          14m
+prometheus-kube-prometheus-stack-prometheus-0               2/2     Running   0          14h
+NAME                                            READY   STATUS    RESTARTS   AGE
+prometheus-kube-prometheus-stack-prometheus-0   2/2     Running   0          14h
+NAME                                                   READY   STATUS    RESTARTS   AGE
+kube-prometheus-stack-prometheus-node-exporter-4wtrv   1/1     Running   0          43m
+kube-prometheus-stack-prometheus-node-exporter-76sqr   1/1     Running   0          14h
+kube-prometheus-stack-prometheus-node-exporter-bbcn6   1/1     Running   0          14m
+NAME                                                        READY   STATUS    RESTARTS   AGE
+kube-prometheus-stack-kube-state-metrics-78dbb76746-blkbp   1/1     Running   0          14h
+ec2-user:~/environment:$ # Check Grafana Operator deployment
+kubectl get pods -l "app.kubernetes.io/name=grafana-operator" -n monitoring
+NAME                                             READY   STATUS    RESTARTS   AGE
+kube-prometheus-stack-grafana-7d96c486b6-5rtmp   3/3     Running   0          14h
+NAME                                READY   STATUS    RESTARTS   AGE
+grafana-operator-5b84df8bc8-v47m6   1/1     Running   0          14h
