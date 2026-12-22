@@ -1,0 +1,19 @@
+Optimize Inference
+In this module, you'll move beyond a working deployment to a performant one. You'll establish a measurement baseline, tune the vLLM inference engine for better throughput and latency, and deploy tiered KV cache offloading to reduce time-to-first-token for workloads with repeated prompts.
+
+Prerequisites
+This module requires the Deploy the Model and Observability sections from the Serve a Model module. The benchmarking workflow uses Grafana dashboards deployed during the Observability section to visualize engine-side metrics.
+What you'll learn
+How to benchmark LLM inference with repeatable, data-driven tests using inference-perf
+How to offload KV cache to CPU RAM (L1) and remote Valkey (L2) using LMCache for cross-request and cross-pod cache reuse
+Module structure
+Section	Description
+Run Benchmarks	Set up inference-perf, establish a performance baseline, find the saturation point, then apply optimizations and measure their impact with data
+KV Cache Offloading	Deploy LMCache with tiered storage (GPU → CPU → Valkey) to reuse computed attention across requests and pods, achieving up to 3.6× TTFT improvement
+Why this matters
+A basic LLM deployment often leaves significant performance on the table. A common issue is redundant prefill computation: the GPU recomputes KV tensors for prompts it has already seen. This module gives you a systematic approach: measure first, then apply KV cache offloading to eliminate that waste and verify with data.
+
+Key metrics you'll track
+TTFT (Time to First Token): responsiveness for interactive use cases
+ITL (Inter-Token Latency): smoothness of streaming output
+TPS (Tokens per Second): overall system throughput under load
