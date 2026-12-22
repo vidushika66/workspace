@@ -1,0 +1,342 @@
+External KV Cache
+Overview
+In this session, you'll add an L2 (remote shared) tier on top of the L1 CPU RAM cache from the previous lab by wiring LMCache to an Amazon ElastiCache Serverless (Valkey)  cluster. Unlike L1, which is local to a single pod's CPU memory, the L2 cache persists across pod restarts and is shared by every vLLM replica. This is the cornerstone of production multi-pod deployments.
+
+Valkey is accessed over TLS (rediss://) and is provisioned in the same VPC as the EKS cluster. LMCache writes to L1 and L2 in parallel on cold requests; on L1 miss it falls back to L2 before recomputing on the GPU.
+
+Deploying the Model with LMCache L1 + L2
+To deploy, we use the same vanilla Pod + ConfigMap pattern from the CPU-RAM lab, plus a provisioned ElastiCache Serverless Valkey cluster. The pod adds three extra env vars (LMCACHE_REMOTE_URL, LMCACHE_REMOTE_SERDE, PYTHONHASHSEED) that wire LMCache to Valkey over TLS.
+
+Benefits of LMCache L2 (Valkey)
+The L2 remote tier unlocks several capabilities that single-pod L1 can't provide:
+
+Persistence across pod restarts: KV cache survives pod crashes, rollouts, and autoscaling events
+Cross-pod cache sharing: Every replica reads from the same warm cache, so new pods don't start cold
+Capacity beyond RAM: Serverless autoscales up to hundreds of GB without capacity planning
+Shared-prompt acceleration: RAG system prompts, tool definitions, and chat templates shared across users/pods are cached once
+High-Level Architecture
+The diagram below shows the two-tier LMCache layout: L1 lives inside each vLLM pod's CPU memory (fast, pod-local), while L2 is an ElastiCache Serverless Valkey cluster in the same VPC, shared by every replica. On cold requests LMCache writes to both tiers in parallel; on L1 miss (fresh pod, crashed replica, autoscaling new replica) it falls back to Valkey over TLS before recomputing on the GPU.
+
+L2 Valkey cross-pod test flow
+
+Testing Strategy: How We Validate L2 Works
+The proof that L2 works is not the TTFT number. For a single short prompt, an L2 read over the network is often no faster (sometimes slower) than recomputing on the GPU, so the TTFT delta will vary from run to run. What definitively proves L2 is:
+
+Valkey dbsize > 0 after a cold request (data was written to the remote cache), and
+the fresh pod's log line LMCache hit tokens: 4096 ... Retrieved ... 0.5312 gb after redeploy (the cache was read back over the network instead of recomputed on the GPU).
+Treat the TTFT numbers as illustrative, and these two signals as the actual pass/fail criteria.
+
+Note: The architecture diagram above shows the standard production deployment with multiple vLLM pods sharing one Valkey cluster, which is where L2 delivers its real cross-pod benefit. In this workshop, however, we use a single pod to validate L2 because the cluster is capacity-constrained (one ODCR slot for the g6e.xlarge GPU instance). We still prove all three L2 guarantees (write, persistence, cross-pod-style read) by deleting the pod and redeploying. Because L1 is process-local to the vLLM pod, the new pod (even if scheduled on the same warm GPU node) starts with an empty L1, functionally equivalent to a second replica as far as LMCache is concerned.
+
+The L1 test (previous lab) could prove L1 with two requests on the same pod. Validating L2 requires a different strategy: the L2 read path only fires when L1 misses. On the same pod, the 2nd request always hits L1 and never touches Valkey.
+
+To force an L1 miss, we delete the pod and redeploy. L1 lives inside the vLLM process's CPU RAM, so when the pod dies, the L1 cache dies with it. The new pod, even if scheduled on the same warm GPU node, starts with empty L1, while Valkey still holds the cache from before. The first request on the new pod must read from L2.
+
+This approach proves all three things that matter:
+
+L2 write path: data actually lands in Valkey on cold requests
+L2 persistence: data survives pod deletion (and, more broadly, any pod, node, or AZ failure. That's an ElastiCache Serverless capability)
+L2 read path: a fresh pod retrieves the cache over the network on L1 miss
+What the ConfigMap Contains
+The valkey-cm ConfigMap mounts the same three static artifacts at /app used in the L1 lab: query-twice.py, python-docs.txt, and bash-docs.txt. The test script is identical to the CPU-RAM lab; no changes are needed because the cache tier is selected by LMCache internally based on what's populated at request time.
+
+What query-twice.py Does in Each Phase
+The same script runs twice, once before pod delete, once after redeploy. Interpretation differs by phase:
+
+Phase 1, Initial pod (before delete):
+
+Request	LMCache state	Expected behavior
+1 (cold)	Empty	GPU computes all tokens → stored to L1 AND L2 in parallel
+2 (warm, 90% overlap)	L1 populated	90% retrieved from local CPU RAM → L1 hit (fast TTFT)
+Phase 2, Fresh pod after redeploy (pod delete, node kept warm):
+
+Request	LMCache state	Expected behavior
+1 (cold)	Empty L1, Valkey still has data from Phase 1	L1 miss → L2 hit → 529 MB pulled over network → GPU uploads
+2 (warm, 90% overlap)	L1 now populated from the L2 fetch above	L1 hit (fast TTFT)
+The critical proof is Phase 2 Request 1: a truly empty L1 serves the prompt from Valkey instead of recomputing on the GPU.
+
+Next, set up the environment, inspect the shared Valkey cache provided for this workshop, and deploy the pod.
+
+Set Up Environment Variables
+1
+2
+3
+4
+5
+6
+7
+8
+# Account ID + S3 bucket for model
+export AWS_ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
+export S3_BUCKET_NAME="genai-models-${AWS_ACCOUNT_ID}"
+
+# AWS_REGION is already set in the workshop environment
+echo "AWS Account ID: $AWS_ACCOUNT_ID"
+echo "AWS Region: $AWS_REGION"
+echo "S3 Bucket: $S3_BUCKET_NAME"
+
+Inspect the Shared Valkey Cache
+A shared ElastiCache Serverless Valkey cache is already available in the same VPC as the EKS cluster. Before deploying the pod, check that the cache is ready and export its endpoint for the pod manifest:
+
+1
+2
+3
+4
+5
+6
+7
+8
+9
+10
+11
+12
+13
+14
+15
+16
+17
+export CACHE_NAME="lmcache-valkey-eks"
+
+# Confirm the cache is available and inspect its engine and endpoint
+aws elasticache describe-serverless-caches \
+  --serverless-cache-name "$CACHE_NAME" \
+  --region "$AWS_REGION" \
+  --query 'ServerlessCaches[0].{Status:Status,Engine:Engine,Endpoint:Endpoint.Address,Port:Endpoint.Port}' \
+  --output table
+
+# Export the endpoint returned by ElastiCache
+export VALKEY_ENDPOINT=$(aws elasticache describe-serverless-caches \
+  --serverless-cache-name "$CACHE_NAME" \
+  --region "$AWS_REGION" \
+  --query 'ServerlessCaches[0].Endpoint.Address' \
+  --output text)
+
+echo "Valkey endpoint: $VALKEY_ENDPOINT"
+
+The status in the table must be available, and VALKEY_ENDPOINT must contain the DNS name shown in the table before you continue.
+
+Important: ElastiCache Serverless requires TLS. The LMCACHE_REMOTE_URL must use rediss:// (double-s), not redis://. Using redis:// will silently fail; writes return success but no data is stored.
+
+Customize the LMCache Pod Manifest
+Substitute the workshop values into the pod manifest:
+
+1
+2
+3
+4
+5
+6
+7
+8
+9
+10
+# Substitute workshop values into the manifest
+envsubst < 400-lmcache/remote-cache-sharing-with-valkey/lmcache-valkey-pod.yaml > /tmp/lmcache-valkey-pod.yaml
+mv /tmp/lmcache-valkey-pod.yaml 400-lmcache/remote-cache-sharing-with-valkey/lmcache-valkey-pod.yaml
+
+# Verify the substituted values
+grep -E "model=s3://|rediss://" 400-lmcache/remote-cache-sharing-with-valkey/lmcache-valkey-pod.yaml
+
+# Apply the Kubernetes resources
+kubectl apply -f 400-lmcache/remote-cache-sharing-with-valkey/lmcache-valkey-configmap.yaml
+kubectl apply -f 400-lmcache/remote-cache-sharing-with-valkey/lmcache-valkey-pod.yaml
+
+Note: The pod uses the same AWS Deep Learning Container (vllm:0.21.0-...-soci) as the L1 lab. Only the Valkey-related environment variables change.
+
+Monitoring the Deployment
+Expected pod startup time:
+
+If you just completed the previous L1 lab, your GPU node is likely still warm. Expect ~2 min to Ready (container image and model weights already cached on the node).
+If Karpenter consolidated the node between labs (~15 min gap), expect ~5 min to Ready (fresh node provisioning + image pull + model download from S3).
+Either path produces identical cache semantics for this lab. Only pod-startup time differs.
+
+1
+2
+kubectl wait --for=condition=ready pod/lmcache-valkey --timeout=600s
+kubectl logs lmcache-valkey | grep -E "ValkeyConnectorAdapter|Connected to remote storage"
+
+Expected output (confirms L2 connector initialized):
+
+LMCache INFO: Discovered adapter: ValkeyConnectorAdapter
+LMCache INFO: Creating Redis connector for URL: rediss://lmcache-valkey-eks-...:6379
+LMCache INFO: Connected to remote storage at rediss://lmcache-valkey-eks-...:6379
+Phase 1, Baseline (Cold + L1 Warm)
+Run the same query-twice.py as the L1 lab. This populates both L1 (CPU RAM) and L2 (Valkey):
+
+1
+kubectl exec lmcache-valkey -- python /app/query-twice.py
+
+Expected output:
+
+Key numbers to watch:
+
+Cold TTFT ≈ 0.45s: true cold; GPU computed KV tensors for all tokens and wrote them to L1 + L2 in parallel
+Warm TTFT ≈ 0.19s: L1 hit on the same pod; the matching prefix was served from local CPU RAM, GPU only prefilled the new 10% tail
+~2.3× improvement: all from L1 (Valkey is not read on the same pod's 2nd request; that's Phase 2's job to prove)
+============================================================
+LMCache L1 (CPU RAM) + L2 (Valkey Remote) Cache Test
+============================================================
+Sends two requests with 90% prompt overlap.
+Cold request writes KV tensors to BOTH L1 (local CPU RAM) and L2
+(Valkey, shared across pods) in parallel. Warm request serves the
+matching prefix from LMCache (L1 first, falling back to L2 on miss).
+
+=== Cold request: LMCache empty on this pod, GPU computes all tokens ===
+Sending 4,092-token prompt to vLLM (model streaming response):
+  Response preview: The **`os`** Python module provides platform-independent access to operating sys...
+  [response truncated - full length: 550 chars]
+[OK] Cold TTFT: 0.446s (KV tensors written to L1 and L2 in parallel)
+
+=== Warm request: same 90% content, LMCache should serve the matching prefix ===
+Sending 4,039-token prompt to vLLM (model streaming response):
+  Response preview: The `os` module in Python provides platform-independent functions for interactin...
+  [response truncated - full length: 554 chars]
+[OK] Warm TTFT: 0.194s (GPU only computed the new 10% tail)
+
+------------------------------------------------------------
+TTFT Improvement: 0.252s (2.3x faster)
+Why: cold had to compute KV tensors for all tokens in the prompt;
+warm served ~90% from LMCache (L1 on this same pod, or L2/Valkey
+for a freshly-deployed pod), so the GPU only had to compute the
+new ~10% (tail bytes + question) from scratch.
+------------------------------------------------------------
+Verifying the L2 Write Path
+Two independent signals confirm L2 is being written (the connector itself was already verified in the Monitoring step above):
+
+Signal 1, put_time on every Stored log line:
+
+1
+kubectl logs lmcache-valkey | grep "Stored" | tail -3
+
+LMCache INFO: Stored 4096 out of total 4096 tokens. size: 0.5312 GB, cost 0.0000 ms, throughput: 0.0000 GB/s; offload_time: 46.3073 ms, put_time: 0.1070 ms
+LMCache INFO: Stored 512 out of total 512 tokens. size: 0.0664 GB, cost 0.0000 ms, throughput: 0.0000 GB/s; offload_time: 5.9408 ms, put_time: 0.0551 ms
+The two fields to look for:
+
+offload_time: L1 (local CPU RAM) write (always present)
+put_time: L2 (remote Valkey) write (only present when LMCACHE_REMOTE_URL is set). If this field is missing, L2 is not being written.
+Signal 2, Valkey has keys after a cold request:
+
+1
+2
+kubectl run vcheck --rm -i --restart=Never --image=redis:7-alpine -- \
+  redis-cli --tls -h $VALKEY_ENDPOINT -p 6379 dbsize
+
+Expected: an integer > 0 (~36 keys for a single 4K-token request).
+
+What this command is doing, and what a "key" means here:
+
+kubectl run vcheck spins up a short-lived pod running the redis:7-alpine image (which ships with the redis-cli tool). The --rm flag auto-deletes the pod as soon as the command finishes.
+redis-cli --tls -h $VALKEY_ENDPOINT -p 6379 dbsize connects to Valkey over TLS (the Valkey Serverless endpoint only accepts rediss:// / TLS connections) and runs the standard DBSIZE command, which returns the total number of keys currently stored in the cache.
+A "key" here is one entry in Valkey's key–value store. LMCache stores KV cache data keyed by a hash of (model path, prefix content). Every LMCACHE_CHUNK_SIZE=256-token chunk of the cached prompt becomes 2 Valkey keys: one kv_bytes key holding the serialized KV tensor blob, and one metadata key describing the chunk (shape, dtype, layer count, etc.). You can see the key names yourself with redis-cli ... scan 0 count 10.
+That's why a single 4K-token request produces ~36 keys: (4096 + 512) tokens cached ÷ 256 tokens/chunk = 18 chunks, then 18 × 2 (kv_bytes + metadata) = 36 keys. DBSIZE = 0 before any request, DBSIZE > 0 after a cold request. A simple, unambiguous proof that LMCache actually wrote KV tensors to Valkey.
+Phase 2, Validating the L2 Read Path
+To force an L1 miss, delete the pod and redeploy. Because L1 lives inside the vLLM process's CPU RAM, killing the pod frees L1. The new pod starts with empty L1 even when it lands on the same warm GPU node. This is both faster and simpler than waiting for the node itself to terminate.
+
+This deletion step is what makes Phase 2 work; do not skip it. If you rerun query-twice.py without deleting the pod first, the second run still hits the pod's existing L1 cache, so the "cold" request looks fast and you see roughly a 1.0x result. That is Phase 1 behavior repeated, not an L2 read. Deleting the pod is the only way to empty L1 and force the fresh pod to read from Valkey.
+
+Delete the pod:
+
+1
+kubectl delete pod lmcache-valkey
+
+Confirm Valkey still has the cache (L2 persists across pod lifecycle):
+
+1
+2
+3
+kubectl run vcheck --rm -i --restart=Never --image=redis:7-alpine -- \
+  redis-cli --tls -h $VALKEY_ENDPOINT -p 6379 dbsize
+# Output: 36 (unchanged, L2 persisted across pod deletion)
+
+Redeploy the pod. The new pod lands on the same warm GPU node (the container image and model weights are already cached there), so it becomes ready in ~2 minutes instead of ~5. L1 is empty because it is process-local, but Valkey still has the cache:
+
+1
+kubectl apply -f 400-lmcache/remote-cache-sharing-with-valkey/lmcache-valkey-pod.yaml
+
+Expected pod startup time: ~2 minutes on a warm node (container image and model weights already cached). The vLLM process restarts, re-connects to Valkey, and reloads the model from local S3 cache.
+
+1
+2
+# Watch pod status until it transitions to Ready
+kubectl wait --for=condition=ready pod/lmcache-valkey --timeout=600s
+
+Confirm the new pod re-established its L2 connection to Valkey (same signature as Phase 1):
+
+1
+kubectl logs lmcache-valkey | grep -E "ValkeyConnectorAdapter|Connected to remote storage"
+
+Expected output:
+
+LMCache INFO: Discovered adapter: ValkeyConnectorAdapter
+LMCache INFO: Connected to remote storage at rediss://lmcache-valkey-eks-...:6379
+Now run the same query-twice.py on the fresh pod. The first request should read 4096 tokens of KV cache from Valkey (L2 hit, slow), and the second should serve from L1 (fast, now rehydrated):
+
+1
+kubectl exec lmcache-valkey -- python /app/query-twice.py
+
+Why we don't terminate the node: L1 is CPU RAM inside the vLLM process, not on the node's disk. Deleting the pod kills the process, which frees L1. A new pod on the same node starts with a fresh process and empty L1. This is identical from LMCache's perspective to landing on a brand-new EC2 instance. The L2 read path fires exactly the same way. ElastiCache Serverless Valkey does persist across node failures as well; we just don't need to demonstrate that here to prove the L2 read path.
+
+Expected Phase 2 output (first request is L2 hit, second is L1 hit):
+
+Key numbers to watch:
+
+Cold TTFT ≈ 2.2s: slower than Phase 1's 0.45s. This is the L2 read: 529 MB of KV tensors pulled from Valkey over TLS into the new pod's CPU RAM, then uploaded to GPU. The fact that it serves the prefix at all (instead of recomputing on GPU from scratch) is the proof that L2 works.
+Warm TTFT ≈ 0.36s: L1 hit, similar to Phase 1's warm. L1 was rehydrated from L2 in the cold request, so the 2nd request behaves like Phase 1's 2nd request.
+~6.1× improvement: larger than Phase 1's 2.3× because Phase 2's "cold" is actually a network fetch, making the 2nd request's L1 hit look relatively faster.
+============================================================
+LMCache L1 (CPU RAM) + L2 (Valkey Remote) Cache Test
+============================================================
+Sends two requests with 90% prompt overlap.
+Cold request writes KV tensors to BOTH L1 (local CPU RAM) and L2
+(Valkey, shared across pods) in parallel. Warm request serves the
+matching prefix from LMCache (L1 first, falling back to L2 on miss).
+
+=== Cold request: LMCache empty on this pod, GPU computes all tokens ===
+Sending 4,092-token prompt to vLLM (model streaming response):
+  Response preview: The **`os`** module in Python provides platform-independent access to operating ...
+  [response truncated - full length: 477 chars]
+[OK] Cold TTFT: 2.215s (KV tensors written to L1 and L2 in parallel)
+
+=== Warm request: same 90% content, LMCache should serve the matching prefix ===
+Sending 4,039-token prompt to vLLM (model streaming response):
+  Response preview: The **`os`** Python module provides platform-independent access to operating sys...
+  [response truncated - full length: 563 chars]
+[OK] Warm TTFT: 0.361s (GPU only computed the new 10% tail)
+
+------------------------------------------------------------
+TTFT Improvement: 1.854s (6.1x faster)
+Why: cold had to compute KV tensors for all tokens in the prompt;
+warm served ~90% from LMCache (L1 on this same pod, or L2/Valkey
+for a freshly-deployed pod), so the GPU only had to compute the
+new ~10% (tail bytes + question) from scratch.
+------------------------------------------------------------
+And the log signature that proves L2 was read (not recomputed on GPU):
+
+1
+kubectl logs lmcache-valkey | grep -E "hit tokens|Retrieved" | head -4
+
+LMCache INFO: Reqid: chatcmpl-8fadaf6b531fdc0f-b9f4cc08, Total tokens 4258, LMCache hit tokens: 4096, need to load: 4096
+LMCache INFO: Retrieved 4096 out of 4096 required tokens (from 4096 total tokens). size: 0.5312 gb
+LMCache INFO: Reqid: chatcmpl-87ee9a58c0a44c88-9207c992, Total tokens 4207, LMCache hit tokens: 4096, need to load: 336
+LMCache INFO: Retrieved 512 out of 512 required tokens (from 4096 total tokens). size: 0.0664 gb
+need to load: 4096 with a corresponding Retrieved ... size: 0.5312 gb is the definitive proof: 4,096 tokens of KV cache (529 MB) were fetched from Valkey into the new pod's CPU memory, then uploaded to GPU.
+
+When L2 wins and when it doesn't: In this single 4K-token prompt test, L2 read (~2.2 s) is actually slower than a true cold GPU compute (~0.45 s, which is what Phase 1's cold request did) because pulling 529 MB of KV tensors over the network from Valkey costs more time than simply recomputing them on the GPU. This is expected for short prompts on a single pod. In production with multiple pods and longer prompts (16K+ tokens), the calculus changes: the shared cache means no pod ever starts truly cold, and the network transfer cost is amortized across many requests that reuse the same cached prefixes (RAG contexts, system prompts, chat history).
+
+Key Configuration Parameters
+Beyond the L1 settings from the previous lab, the L2 Valkey tier adds these environment variables and vLLM arguments:
+
+LMCACHE_REMOTE_URL=rediss://<endpoint>:6379: L2 endpoint, must use rediss:// (TLS) for ElastiCache Serverless
+LMCACHE_REMOTE_SERDE=naive: Serialization format for remote KV chunks (the cachegen format has a known bug, always use naive)
+PYTHONHASHSEED=0: Required for stable cache keys across pod restarts; without this, a new pod computes different hash values and never finds the existing L2 entries
+--served-model-name=ministral: Must be identical across all pods sharing the cache, the model name is part of every cache key
+kv_role=kv_both in --kv-transfer-config: Every pod is both a KV producer (writes on cold) and consumer (reads on L1 miss); for disaggregated prefill/decode deployments you'd split these into kv_producer and kv_consumer roles
+Cleanup
+When finished, delete only the Kubernetes resources created in this exercise:
+
+1
+2
+kubectl delete pod lmcache-valkey
+kubectl delete configmap valkey-cm
+
+The shared Valkey cache remains available after this exercise. Infrastructure cleanup removes it later with the rest of the workshop environment.
